@@ -5,6 +5,9 @@
   font-synthesis: none;
 }
 html { touch-action: pan-x pan-y; }
+/* Full-screen surfaces own the scroll. Without this the note list keeps
+   scrolling behind the editor and shows a stray scrollbar. */
+html:has(#editor:not([hidden])), html:has(.category-panel:not([hidden])), html:has(.settings-panel:not([hidden])), html:has(.history-panel:not([hidden])), html:has(.mindmap-dialog[open]), html:has(.drawing-dialog[open]) { overflow: hidden; }
 
 * { box-sizing: border-box; }
 body { margin: 0; }
@@ -135,7 +138,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .empty { padding: 80px 0; color: #999; text-align: center; font-size: 14px; }
 #fab, .tabbar { display: none; }
 
-.editor { position: fixed; inset: 0; z-index: 6; width: 100%; height: 100dvh; display: flex; flex-direction: column; border: 0; background: #fff; }
+.editor { position: fixed; inset: 0; z-index: 6; width: 100%; height: 100dvh; display: flex; flex-direction: column; padding-bottom: var(--keyboard-inset, 0px); overflow: hidden; overscroll-behavior: contain; border: 0; background: #fff; }
 .editor-top { width: min(860px, 100%); height: 72px; flex: none; display: flex; align-items: center; justify-content: space-between; margin: 0 auto; padding: 0 27px; }
 .editor-top-actions { display: flex; align-items: center; gap: 16px; }
 .editor-top button { display: grid; place-items: center; width: 36px; height: 36px; padding: 4px; border: 0; background: none; color: #333; }
@@ -153,7 +156,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 #create-mindmap-inline { position: absolute; z-index: 1; top: 25px; left: 180px; display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border: 0; border-radius: 13px; background: #fff9e9; color: #e4a900; font-size: 14px; }
 #create-mindmap-inline[hidden] { display: none; }
 #create-mindmap-inline svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-#note-body { position: relative; flex: 1; min-height: 0; width: 100%; margin: 0; padding: 32px 34px 36px; overflow-y: auto; border: 0; outline: 0; background: none; color: #242424; font-size: 17px; line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; }
+#note-body { position: relative; flex: 1; min-height: 0; width: 100%; margin: 0; padding: 32px 34px 36px; overflow-y: auto; overscroll-behavior: contain; border: 0; outline: 0; background: none; color: #242424; font-size: 17px; line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; }
 #note-body:has(> p:only-child:empty)::before, #note-body:has(> p:only-child > br:only-child)::before { content: attr(data-placeholder); position: absolute; top: 32px; left: 34px; color: #b0b0b0; pointer-events: none; }
 #note-body p { margin: 0 0 1.15em; min-height: 1.8em; }
 #note-body h1, #note-body h2, #note-body h3 { line-height: 1.4; margin: .6em 0 .5em; }
@@ -182,6 +185,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 #note-body .rich-attachment audio { max-width: 100%; margin-top: 6px; }
 #note-body .rich-attachment button, #note-body .rich-attachment a { border: 0; padding: 5px 0; background: none; color: #4477a6; }
 #note-body .rich-attachment.image-attachment { display: block; width: min(calc(100% * var(--image-scale, 1)), calc(500px * var(--image-scale, 1))); max-width: 100%; padding: 0; border: 0; border-radius: 10px; background: transparent; cursor: pointer; }
+#note-body img { max-width: 100%; height: auto; }
 #note-body .rich-attachment.image-attachment img { display: block; width: 100%; max-width: none; max-height: 520px; margin: 0; border-radius: 10px; object-fit: contain; }
 #note-body .rich-attachment.image-attachment figcaption { margin-top: 7px; color: #777; font-size: 13px; }
 .attachment-caption-input { width: 100%; margin-top: 8px; padding: 9px; border: 1px solid #ddd; border-radius: 8px; background: #fff; font-size: 14px; }
@@ -198,13 +202,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .editor-toolbar button svg { width: 27px; height: 27px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .editor-toolbar button circle:not(:first-child) { stroke: currentColor; }
 .editor-toolbar button:active { background: #fff5d6; color: #d59a00; }
+.editor.keyboard-open .editor-toolbar { padding-bottom: 7px; }
 #show-format, #hide-format { position: sticky; right: 0; z-index: 1; margin-left: auto; background: #fffffff0; box-shadow: -6px 0 12px #fff9; }
 #show-format { font-size: 26px; font-weight: 500; }
 .format-toolbar button { font-size: 19px; font-weight: 500; }
 .format-toolbar button:first-child, .format-toolbar button:nth-child(2) { font-size: 16px; font-weight: 700; }
 .format-toolbar button:last-child { font-size: 31px; font-weight: 300; }
 .format-toolbar button svg { width: 25px; height: 25px; }
-.background-strip { position: absolute; z-index: 5; right: 0; bottom: calc(65px + env(safe-area-inset-bottom)); left: 0; display: flex; gap: 11px; padding: 15px 20px; overflow-x: auto; border-top: 1px solid #eee; background: #ffffffed; box-shadow: 0 -8px 24px #0000000a; scrollbar-width: none; }
+.background-strip { position: absolute; z-index: 5; right: 0; bottom: calc(65px + max(env(safe-area-inset-bottom), var(--keyboard-inset, 0px))); left: 0; display: flex; gap: 11px; padding: 15px 20px; overflow-x: auto; border-top: 1px solid #eee; background: #ffffffed; box-shadow: 0 -8px 24px #0000000a; scrollbar-width: none; }
 .background-strip button { flex: none; width: 68px; height: 82px; border: 1px solid #ddd; border-radius: 13px; background: #fff; box-shadow: 0 2px 8px #0000000a; }
 .background-strip button.active { outline: 2px solid #e6a900; outline-offset: 2px; }
 .more-menu { position: absolute; z-index: 5; top: 65px; right: 20px; display: grid; min-width: 180px; padding: 7px; border: 1px solid #eee; border-radius: 14px; background: #fff; box-shadow: 0 12px 35px #00000018; }
@@ -336,7 +341,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .drawing-size-preview { flex: none; width: 14px; height: 14px; border-radius: 50%; background: #333; }
 .drawing-size input { flex: 1; min-width: 0; accent-color: #f4ae00; }
 .drawing-size output { min-width: 17px; color: #888; font-size: 12px; text-align: right; }
-.mindmap-dialog { position: fixed; inset: 0; width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0; background: #fff; color: #222; touch-action: pan-x pan-y; }
+.mindmap-dialog { position: fixed; inset: 0; width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0 0 var(--keyboard-inset, 0px); border: 0; border-radius: 0; background: #fff; color: #222; touch-action: pan-x pan-y; overflow: hidden; }
 .mindmap-dialog[open] { display: flex; flex-direction: column; }
 .mindmap-dialog [hidden] { display: none !important; }
 .mindmap-dialog::backdrop { background: #fff; }
@@ -375,7 +380,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .mindmap-dialog footer button { display: grid; place-items: center; width: 45px; height: 45px; border: 0; border-radius: 11px; background: none; color: #333; font-size: 25px; }
 .mindmap-dialog footer svg { width: 25px; height: 25px; fill: none; stroke: currentColor; stroke-width: 1.8; }
 .mindmap-dialog footer button:disabled { opacity: .35; }
-.mindmap-dialog #mindmap-map-tools { position: absolute; right: 50%; bottom: calc(16px + env(safe-area-inset-bottom)); transform: translateX(50%); width: min(360px, calc(100vw - 32px)); min-height: 58px; justify-content: space-evenly; padding: 6px 12px; border: 0; border-radius: 32px; background: #fffffff2; box-shadow: 0 5px 28px #00000018; backdrop-filter: blur(20px); }
+.mindmap-dialog #mindmap-map-tools { position: absolute; right: 50%; bottom: calc(16px + max(env(safe-area-inset-bottom), var(--keyboard-inset, 0px))); transform: translateX(50%); width: min(360px, calc(100vw - 32px)); min-height: 58px; justify-content: space-evenly; padding: 6px 12px; border: 0; border-radius: 32px; background: #fffffff2; box-shadow: 0 5px 28px #00000018; backdrop-filter: blur(20px); }
 #record-status { color: #888; font-size: 14px; }
 #toast { position: fixed; left: 50%; bottom: 110px; z-index: 100; transform: translateX(-50%); padding: 9px 15px; border-radius: 11px; background: #222e; color: #fff; font-size: 13px; }
 

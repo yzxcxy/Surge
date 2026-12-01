@@ -10,7 +10,7 @@ if (window.Capacitor?.isNativePlatform?.()) document.documentElement.classList.a
 
 let db, key, server = null, token = null, actor, clock = 0, cursor = 0;
 let notes = new Map(), current = null, draftId = null, view = 'all', tab = 'notes', query = '';
-let syncing = false, syncTimer, writeQueue = Promise.resolve(), draftCommit = Promise.resolve();
+let syncing = false, syncQueued = false, syncTimer, writeQueue = Promise.resolve(), draftCommit = Promise.resolve();
 let folderCatalog = [], folderDialogMode = 'create', renameFrom = '', folderAssignId = null;
 let categorySelectMode = false, selectedCategories = new Set();
 let attachmentUrls = [];
@@ -872,16 +872,29 @@ function closeEditor() {
     editorClosing = false;
   }, () => { editorClosing = false; });
 }
-function updateEditorViewport() {
+function visibleViewport() {
   const viewport = window.visualViewport;
-  $('editor').style.height = Math.min(viewport?.height || window.innerHeight, nativeVisibleHeight) + 'px';
-  $('editor').style.top = (viewport?.offsetTop || 0) + 'px';
+  const layoutHeight = window.innerHeight;
+  const visible = Math.min(viewport?.height || layoutHeight, nativeVisibleHeight);
+  const offsetTop = viewport?.offsetTop || 0;
+  return { layoutHeight, offsetTop, visible, inset: Math.max(0, layoutHeight - visible - offsetTop) };
+}
+// The editor stays as tall as the layout viewport and reserves the keyboard
+// area with padding. Shrinking the full-screen editor instead would expose the
+// note list behind it while the keyboard slides in.
+function applyKeyboardViewport(element, { layoutHeight, offsetTop, inset }) {
+  element.style.top = offsetTop + 'px';
+  element.style.height = Math.max(0, layoutHeight - offsetTop) + 'px';
+  element.style.setProperty('--keyboard-inset', inset + 'px');
+  element.classList.toggle('keyboard-open', inset > 0);
+}
+function updateEditorViewport() {
+  applyKeyboardViewport($('editor'), visibleViewport());
 }
 function updateTodoViewport() {
   if (!$('todo-dialog').open) return;
-  const viewport = window.visualViewport;
-  const visible = Math.min(viewport?.height || window.innerHeight, nativeVisibleHeight);
-  $('todo-dialog').style.bottom = Math.max(0, window.innerHeight - visible - (viewport?.offsetTop || 0)) + 'px';
+  const { visible, inset } = visibleViewport();
+  $('todo-dialog').style.bottom = inset + 'px';
   $('todo-dialog').style.maxHeight = Math.min(visible, 760) + 'px';
 }
 window.surgeSetVisibleHeight = height => {
@@ -891,8 +904,10 @@ window.surgeSetVisibleHeight = height => {
   updateTodoViewport();
 };
 async function sync() {
-  if (syncing || !server || !token || !key) return;
+  if (!server || !token || !key) return;
+  if (syncing) { syncQueued = true; return; }
   syncing = true;
+  let completed = false;
   status('正在同步…');
   try {
     await writeQueue;
@@ -927,6 +942,7 @@ async function sync() {
       if (current && !$('editor').contains(document.activeElement)) openEditor(current);
     }
     status('已同步', 'online');
+    completed = true;
   } catch (error) {
     if (error.name === 'OperationError') {
       server = null;
@@ -937,7 +953,21 @@ async function sync() {
       status(navigator.onLine ? '同步失败' : '离线可用', navigator.onLine ? 'error' : '');
     }
     console.warn(error);
-  } finally { syncing = false; }
+  } finally {
+    syncing = false;
+    // Edits and attachments created while this sync was running were never in
+    // its upload batch. Keep going so an image is not shown as synced while it
+    // still only exists on this device.
+    let pending = false;
+    if (completed) {
+      try {
+        const [opsLeft, blobsLeft] = await Promise.all([allOps(db), allBlobs(db)]);
+        pending = opsLeft.some(op => op.localPending) || blobsLeft.some(blob => blob.localPending);
+      } catch (error) { console.warn(error); }
+    }
+    if (completed && (pending || syncQueued)) scheduleSync();
+    syncQueued = false;
+  }
 }
 async function activateVault(candidateKey, ops) {
   const [state, folders, storedClock, storedActor, storedCursor] = await Promise.all([
@@ -1392,9 +1422,7 @@ const outlineViewIcon = '<svg viewBox="0 0 24 24"><path d="M5 5h15M5 12h15M5 19h
 function updateMindmapViewport() {
   const dialog = $('mindmap-dialog');
   if (!dialog.open) return;
-  const viewport = window.visualViewport;
-  dialog.style.height = Math.min(viewport?.height || window.innerHeight, nativeVisibleHeight) + 'px';
-  dialog.style.top = (viewport?.offsetTop || 0) + 'px';
+  applyKeyboardViewport(dialog, visibleViewport());
 }
 function focusMindmap(index) {
   const input = $('mindmap-items').children[index]?.querySelector('input');
@@ -2059,6 +2087,56 @@ document.addEventListener('selectionchange', () => {
   if (selection.rangeCount && $('note-body').contains(selection.anchorNode)) bodyRange = selection.getRangeAt(0).cloneRange();
 });
 $('note-body').addEventListener('change', event => { if (event.target.matches('input[type="checkbox"]')) saveEditorBody(); });
+// Browsers otherwise paste or drop a raw <img> into the note. That image
+// cannot be resized and disappears as soon as the markdown is saved, so turn
+// clipboard and dropped files into encrypted attachments instead.
+const attachmentFiles = data => {
+  const fromItems = [...(data?.items || [])].filter(item => item.kind === 'file')
+    .map(item => item.getAsFile()).filter(Boolean);
+  return fromItems.length ? fromItems : [...(data?.files || [])].filter(Boolean);
+};
+const imageSourceFiles = data => {
+  const html = data?.getData?.('text/html') || '';
+  if (!html) return [];
+  const sources = [...new DOMParser().parseFromString(html, 'text/html').querySelectorAll('img')]
+    .map(image => image.getAttribute('src') || '').filter(source => /^data:image\//.test(source));
+  return sources.map((source, index) => ({ source, index }));
+};
+async function storePastedImages(files, sources) {
+  for (const file of files) await storeFile(file, /^image\//.test(file.type) ? 'image' : 'file');
+  for (const { source, index } of sources) {
+    try {
+      const blob = await (await fetch(source)).blob();
+      await storeFile(new File([blob], `图片 ${index + 1}.png`, { type: blob.type || 'image/png' }), 'image');
+    } catch (error) { console.warn(error); }
+  }
+}
+$('note-body').addEventListener('paste', event => {
+  const files = attachmentFiles(event.clipboardData);
+  const sources = files.length ? [] : imageSourceFiles(event.clipboardData);
+  if (!files.length && !sources.length) return;
+  // Keep the browser's rich-text paste when the clipboard also carries real
+  // text; a screenshot or copied image has no plain text.
+  if ((event.clipboardData?.getData('text/plain') || '').trim()) return;
+  event.preventDefault();
+  storePastedImages(files, sources);
+});
+$('editor').addEventListener('dragover', event => {
+  const types = [...(event.dataTransfer?.types || [])];
+  if (!types.includes('Files') && !types.includes('text/html')) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'copy';
+});
+$('editor').addEventListener('drop', event => {
+  const files = attachmentFiles(event.dataTransfer);
+  const sources = files.length ? [] : imageSourceFiles(event.dataTransfer);
+  if (!files.length && !sources.length) return;
+  event.preventDefault();
+  storePastedImages(files, sources);
+});
+// Never let a stray file drop replace the app with the dropped document.
+window.addEventListener('dragover', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault(); });
+window.addEventListener('drop', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault(); });
 $('note-title').oninput = event => { if (!composingTitle && /[\r\n]/.test(event.target.value)) event.target.value = event.target.value.replace(/[\r\n]+/g, ' '); resizeNoteTitle(); if (current && !composingTitle) { if (draftId === current && event.target.value) { draftUntouched = false; $('create-mindmap-inline').hidden = true; } changeNote(current, 'title', event.target.value); } };
 $('note-body').oninput = () => { if (current && !composingBody) { if (draftId === current && $('note-body').textContent.trim()) { draftUntouched = false; $('create-mindmap-inline').hidden = true; } applyMarkdownShortcut(); saveEditorBody(); } };
 $('note-folder').onclick = openNoteFolderDialog;
@@ -2343,6 +2421,7 @@ $('record-cancel').onclick = () => {
 $('record-pick').onclick = () => { $('record-dialog').close(); $('pick-audio').click(); };
 window.visualViewport?.addEventListener('resize', () => { updateEditorViewport(); updateMindmapViewport(); updateTodoViewport(); });
 window.visualViewport?.addEventListener('scroll', () => { updateEditorViewport(); updateMindmapViewport(); updateTodoViewport(); });
+window.addEventListener('resize', () => { updateEditorViewport(); updateMindmapViewport(); updateTodoViewport(); });
 window.addEventListener('online', sync);
 window.addEventListener('popstate', () => { $('settings-panel').hidden = true; });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { sync(); queueReminderSync(); } });

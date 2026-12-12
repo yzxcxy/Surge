@@ -1193,6 +1193,8 @@ function handleStructuredEdit(event, action) {
   if (checkbox && range.startContainer === item && range.startOffset === 0) tail.setStartAfter(checkbox);
   else tail.setStart(range.startContainer, range.startOffset);
   const remainder = tail.extractContents();
+  // An empty list item needs a line box so vertical caret movement can reach it.
+  if (!item.textContent && !item.querySelector('br, input, img')) item.append(document.createElement('br'));
   const next = document.createElement(item.tagName.toLowerCase());
   if (checkbox) {
     const nextCheckbox = document.createElement('input');

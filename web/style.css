@@ -164,6 +164,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 #note-body h2 { font-size: 1.25em; }
 #note-body h3 { font-size: 1.1em; }
 #note-body ul, #note-body ol { margin: 0 0 1.15em; padding-left: 1.4em; }
+#note-body :is(ul, ol):has(+ :is(ul, ol)) { margin-bottom: 0; }
 #note-body li { padding-left: .15em; }
 #note-body li:has(> input[type=checkbox]) { list-style: none; margin-left: -1.4em; }
 #note-body li input[type=checkbox] { width: 18px; height: 18px; margin: 0 9px 0 0; vertical-align: middle; accent-color: #ffb900; }

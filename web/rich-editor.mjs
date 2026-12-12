@@ -188,6 +188,9 @@ export function renderMarkdown(source, root) {
           appendInline(li, lines[i++].trimStart());
         }
         list.append(li);
+        // Older saves could contain an indented empty line from a caret placeholder.
+        // Keep the following item in the same list when that is the only separator.
+        if (/^ {2,}$/.test(lines[i] || '') && (ordered ? /^\s*\d+\.\s/.test(lines[i + 1] || '') : /^\s*[-*]\s/.test(lines[i + 1] || ''))) i++;
       }
       root.append(list);
       continue;
@@ -248,7 +251,11 @@ function serializeBlock(node) {
   if (tag === 'pre') return `${node.dataset.fence || '```'}${node.dataset.info || ''}\n${node.textContent || ''}\n${node.dataset.fence || '```'}`;
   if (tag === 'ul' || tag === 'ol') return [...node.children].map((li, index) => {
     const checkbox = li.querySelector(':scope > input[type="checkbox"]');
-    const raw = [...li.childNodes].filter(child => child !== checkbox).map(inlineMarkdown).join('');
+    const children = [...li.childNodes].filter(child => child !== checkbox);
+    // A trailing BR is the browser's caret placeholder, not an extra line of text.
+    // Two trailing BRs, however, represent an intentional final line break.
+    if (children.at(-1)?.nodeName === 'BR' && children.at(-2)?.nodeName !== 'BR') children.pop();
+    const raw = children.map(inlineMarkdown).join('');
     const text = checkbox ? raw.replace(/^[\u00a0 ]/, '') : raw;
     const prefix = (tag === 'ol' ? `${(node.start || 1) + index}. ` : '- ') + (checkbox ? `[${checkbox.checked ? 'x' : ' '}] ` : '');
     return prefix + text.split('\n').join('\n    ');

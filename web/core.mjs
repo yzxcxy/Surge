@@ -94,17 +94,25 @@ export async function fetchInfo(server) {
   if (info.protocol !== 1 || !info.salt) throw new Error('Incompatible server');
   return info;
 }
-export async function exchange(server, token, cursor, pending) {
+export function vaultUrl(url,salt) {
+  return salt ? url+(url.includes('?')?'&':'?')+'salt='+encodeURIComponent(salt) : url;
+}
+function checkGeneration(response) {
+  if(response.status===409) throw Object.assign(new Error('同步口令已变更，请使用新口令重新连接'),{code:'VAULT_CHANGED'});
+}
+export async function exchange(server, token, cursor, pending, salt) {
   const base = server.replace(/\/$/, '');
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
   for (let i = 0; i < pending.length; i += 100) {
-    const response = await fetch(base + '/api/ops', { method: 'POST', headers, body: JSON.stringify({ ops: pending.slice(i, i + 100) }) });
+    const response = await fetch(vaultUrl(base + '/api/ops',salt), { method: 'POST', headers, body: JSON.stringify({ ops: pending.slice(i, i + 100) }) });
+    checkGeneration(response);
     if (!response.ok) throw new Error('Upload failed: ' + response.status);
   }
   const received = [];
   let next = cursor, more;
   do {
-    const response = await fetch(base + '/api/ops?after=' + next, { headers });
+    const response = await fetch(vaultUrl(base + '/api/ops?after=' + next,salt), { headers });
+    checkGeneration(response);
     if (!response.ok) throw new Error('Download failed: ' + response.status);
     const page = await response.json();
     received.push(...page.ops);
@@ -112,12 +120,14 @@ export async function exchange(server, token, cursor, pending) {
   } while (more);
   return { ops: received, cursor: next };
 }
-export async function uploadBlob(server, token, blob) {
-  const response = await fetch(server.replace(/\/$/, '') + '/api/blobs/' + blob.id, { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ ciphertext: blob.ciphertext }) });
+export async function uploadBlob(server, token, blob, salt) {
+  const response = await fetch(vaultUrl(server.replace(/\/$/, '') + '/api/blobs/' + blob.id,salt), { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ ciphertext: blob.ciphertext }) });
+  checkGeneration(response);
   if (!response.ok) throw new Error('Attachment upload failed: ' + response.status);
 }
-export async function downloadBlob(server, token, id) {
-  const response = await fetch(server.replace(/\/$/, '') + '/api/blobs/' + id, { headers: { Authorization: 'Bearer ' + token } });
+export async function downloadBlob(server, token, id, salt) {
+  const response = await fetch(vaultUrl(server.replace(/\/$/, '') + '/api/blobs/' + id,salt), { headers: { Authorization: 'Bearer ' + token } });
+  checkGeneration(response);
   if (!response.ok) throw new Error('Attachment download failed: ' + response.status);
   return (await response.json()).ciphertext;
 }

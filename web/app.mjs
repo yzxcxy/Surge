@@ -1,3 +1,4 @@
+import { resetPassphrase } from './rekey.mjs';
 import { initializePreferences, locale, setLanguage, setTheme, t } from './preferences.mjs';
 import { bytesToUrl, decryptValue, deriveKey, downloadBlob, encryptValue, exchange, fetchInfo, historyForNote, makeOp, materialize, reencryptOps, uploadBlob, urlToBytes } from './core.mjs';
 import { allBlobs, allOps, getBlob, getMeta, openDb, pruneNote, putBlobs, putMeta, putOps, replaceVault } from './db.mjs';
@@ -8,6 +9,7 @@ import { lunarDayLabel, reminderOccurrences, reminderNotificationId } from './to
 const $ = id => document.getElementById(id);
 if (window.Capacitor?.isNativePlatform?.()) document.documentElement.classList.add('native-app');
 
+let resetting=false, sessionSalt;
 let db, key, server = null, token = null, actor, clock = 0, cursor = 0;
 let notes = new Map(), current = null, draftId = null, view = 'all', tab = 'notes', query = '';
 let syncing = false, syncQueued = false, syncTimer, writeQueue = Promise.resolve(), draftCommit = Promise.resolve();
@@ -15,6 +17,8 @@ let folderCatalog = [], folderDialogMode = 'create', renameFrom = '', folderAssi
 let categorySelectMode = false, selectedCategories = new Set();
 let attachmentUrls = [];
 let bodyRange = null;
+let editorHistory = [], editorHistoryIndex = -1, historyRestoring = false, historyMutationDepth = 0, historyKeyHandled = false;
+let attachmentWriteQueue = Promise.resolve();
 let attachmentTarget = null, attachmentPayload = null;
 let selectMode = false, selectedNotes = new Set(), moveTargets = [];
 let editingTodoId = null, todoExpanded = new Set(), completedTodosOpen = true;
@@ -73,8 +77,10 @@ function showSettings() {
   $('token').value = localStorage.getItem('surge-token') || '';
   $('sync-passphrase').value = '';
   $('settings-error').textContent = '';
+  $('reset-result').textContent = '';
   $('settings-sync-state').textContent = server ? '已开启' : '未开启';
   $('disable-sync').hidden = !server;
+  $('reset-sync').hidden = !server;
   $('sync-details').open = false;
   $('current-version').textContent = APP_VERSION;
   $('settings-panel').hidden = false;
@@ -807,6 +813,7 @@ function openEditor(id, sourceCard = null) {
   clearAttachmentUrls();
   renderMarkdown(note.body, $('note-body'));
   bodyRange = null;
+  resetEditorHistory();
   $('edit-date').textContent = editDate(note.updatedAt, $('note-body').textContent.length);
   $('pin-note').textContent = note.pinned ? '取消置顶' : '置顶';
   $('delete-note').hidden = note.deleted;
@@ -903,7 +910,8 @@ window.surgeSetVisibleHeight = height => {
   updateMindmapViewport();
   updateTodoViewport();
 };
-async function sync() {
+async function sync(forReset=false) {
+  if(resetting && forReset!==true) return;
   if (!server || !token || !key) return;
   if (syncing) { syncQueued = true; return; }
   syncing = true;
@@ -911,14 +919,18 @@ async function sync() {
   status('正在同步…');
   try {
     await writeQueue;
+    if((await getMeta(db,'salt'))!==sessionSalt) {
+      status('同步口令已变更，请重新打开应用','error');
+      return false;
+    }
     const pendingBlobs = (await allBlobs(db)).filter(blob => blob.localPending);
     for (const blob of pendingBlobs) {
-      await uploadBlob(server, token, blob);
+      await uploadBlob(server, token, blob, sessionSalt);
       await putBlobs(db, [{ ...blob, localPending: false }]);
     }
     const all = await allOps(db);
     const pending = all.filter(op => op.localPending);
-    const result = await exchange(server, token, cursor, pending.map(cleanOp));
+    const result = await exchange(server, token, cursor, pending.map(cleanOp), sessionSalt);
     await writeQueue;
     const latest = await allOps(db);
     const known = new Set(latest.map(op => op.id));
@@ -944,11 +956,14 @@ async function sync() {
     status('已同步', 'online');
     completed = true;
   } catch (error) {
-    if (error.name === 'OperationError') {
+    if (error.name === 'OperationError' || error.code==='VAULT_CHANGED') {
       server = null;
       token = null;
       localStorage.setItem('surge-sync-enabled', '0');
+      $('settings-sync-state').textContent='未开启';
+      $('disable-sync').hidden=$('reset-sync').hidden=true;
       status('同步密钥不匹配', 'error');
+      if(error.code==='VAULT_CHANGED') toast('同步口令已变更，请在设置中输入新口令并重新连接');
     } else {
       status(navigator.onLine ? '同步失败' : '离线可用', navigator.onLine ? 'error' : '');
     }
@@ -968,6 +983,7 @@ async function sync() {
     if (completed && (pending || syncQueued)) scheduleSync();
     syncQueued = false;
   }
+  return completed;
 }
 async function activateVault(candidateKey, ops) {
   const [state, folders, storedClock, storedActor, storedCursor] = await Promise.all([
@@ -975,6 +991,7 @@ async function activateVault(candidateKey, ops) {
     getMeta(db, 'actor'), getMeta(db, 'cursor')
   ]);
   key = candidateKey;
+  sessionSalt=await getMeta(db,'salt');
   notes = state.notes;
   folderCatalog = folders ? await decryptValue(key, folders) : [];
   clock = Math.max(state.maxClock, storedClock || 0);
@@ -1042,13 +1059,14 @@ async function connectSync() {
     await writeQueue;
     const info = await fetchInfo(candidateServer);
     const remoteKey = await deriveKey(passphrase, info.salt);
-    const remote = await exchange(candidateServer, candidateToken, 0, []);
+    const remote = await exchange(candidateServer, candidateToken, 0, [], info.salt);
     await materialize(remote.ops, remoteKey);
     const migrated = await reencryptOps(await allOps(db), key, remoteKey);
     const migratedBlobs = [];
     for (const blob of await allBlobs(db)) migratedBlobs.push({ ...blob, ciphertext: await encryptValue(remoteKey, await decryptValue(key, blob.ciphertext)), localPending: true });
     await replaceVault(db, migrated, { deviceKey: remoteKey, salt: info.salt, cursor: 0, folders: await encryptValue(remoteKey, folderCatalog) }, migratedBlobs);
     key = remoteKey;
+    sessionSalt=info.salt;
     cursor = 0;
     server = candidateServer;
     token = candidateToken;
@@ -1057,7 +1075,7 @@ async function connectSync() {
     localStorage.setItem('surge-sync-enabled', '1');
     $('sync-passphrase').value = '';
     $('settings-sync-state').textContent = '已开启';
-    $('disable-sync').hidden = false;
+    $('disable-sync').hidden = $('reset-sync').hidden = false;
     await sync();
   } catch (error) {
     $('settings-error').textContent = error.name === 'OperationError' ? '同步口令不匹配' : error.message;
@@ -1069,8 +1087,47 @@ function disableSync() {
   clearTimeout(syncTimer);
   localStorage.setItem('surge-sync-enabled', '0');
   $('settings-sync-state').textContent = '未开启';
-  $('disable-sync').hidden = true;
+  $('disable-sync').hidden = $('reset-sync').hidden = true;
   status('仅本机');
+}
+async function submitReset(event) {
+  event.preventDefault();
+  if(resetting) return;
+  const dialog=$('reset-dialog'), message=$('reset-message');
+  const phrase=$('reset-new').value;
+  if(phrase.length<8 || !phrase.trim()) { message.textContent='请设置至少 8 个字符的新口令'; return; }
+  if(phrase!==$('reset-confirm').value) { message.textContent='两次口令不一致'; return; }
+  if(syncing) { message.textContent='请等待当前同步完成后重试'; return; }
+  resetting=true;
+  clearTimeout(syncTimer);
+  const controls=dialog.querySelectorAll('input,button');
+  controls.forEach(el=>el.disabled=true);
+  const progress=text=>{message.textContent=text;};
+  try {
+    progress('正在同步并检查本机数据…');
+    if(!await sync(true)) throw new Error('同步未完成，请检查网络和同步设置后重试');
+    await writeQueue;
+    const ops=await allOps(db), blobs=await allBlobs(db);
+    const result=await resetPassphrase({server,token,key,salt:sessionSalt,cursor,ops,blobs,folders:folderCatalog,passphrase:phrase,progress});
+    try {
+      await replaceVault(db,result.ops,result.meta,result.blobs,{ops:ops.length,blobs:blobs.length,salt:sessionSalt});
+    } catch {
+      disableSync();
+      throw new Error('服务器口令已更新，本机未切换。请保留本机数据，在同步设置中使用新口令重新连接。');
+    }
+    key=result.meta.deviceKey;
+    sessionSalt=result.meta.salt;
+    $('sync-passphrase').value='';
+    dialog.close();
+    $('settings-error').textContent='';
+    $('reset-result').textContent=`已重置同步口令，校验了 ${cursor} 条历史记录和 ${result.attachments} 个附件。其他设备请使用新口令重新连接。`;
+    status('已同步','online');
+  } catch(error) {
+    progress(error.name==='OperationError'?'无法解密全部数据，已停止重置。请保留本机数据。':error.message);
+  } finally {
+    resetting=false;
+    controls.forEach(el=>el.disabled=false);
+  }
 }
 function toast(message) {
   const element = $('toast');
@@ -1100,26 +1157,286 @@ function focusRange(range = editorRange()) {
 function saveEditorBody() {
   if (current) return changeNote(current, 'body', serializeMarkdown($('note-body')));
 }
+function caretSnapshot(range) {
+  const body = $('note-body');
+  if (!range || !body.contains(range.startContainer)) return null;
+  const path = [];
+  let node = range.startContainer;
+  while (node && node !== body) {
+    path.unshift([...node.parentNode.childNodes].indexOf(node));
+    node = node.parentNode;
+  }
+  return { path, offset: range.startOffset };
+}
+function rangeFromCaretSnapshot(snapshot) {
+  const body = $('note-body');
+  if (!snapshot) return null;
+  let node = body;
+  for (const index of snapshot.path) {
+    node = node.childNodes[index];
+    if (!node) return null;
+  }
+  const range = document.createRange();
+  try {
+    if (node.nodeType === Node.TEXT_NODE) range.setStart(node, Math.min(snapshot.offset, node.length));
+    else range.setStart(node, Math.min(snapshot.offset, node.childNodes.length));
+    range.collapse(true);
+    return range;
+  } catch { return null; }
+}
+function editorSnapshot() {
+  const body = $('note-body');
+  const clone = body.cloneNode(true);
+  for (const card of clone.querySelectorAll('.rich-attachment[data-blob-id]')) {
+    card.replaceChildren();
+    delete card.dataset.loaded;
+    card.classList.remove('image-attachment');
+    card.removeAttribute('style');
+    card.removeAttribute('tabindex');
+    card.removeAttribute('role');
+    card.removeAttribute('aria-label');
+  }
+  const originals = body.querySelectorAll('input[type="checkbox"]');
+  clone.querySelectorAll('input[type="checkbox"]').forEach((input, index) => {
+    if (originals[index]?.checked) input.setAttribute('checked', '');
+    else input.removeAttribute('checked');
+  });
+  return { html: clone.innerHTML, caret: caretSnapshot(currentEditorRange()) };
+}
+function currentEditorRange() {
+  const body = $('note-body');
+  const selection = window.getSelection();
+  if (selection?.rangeCount && body.contains(selection.getRangeAt(0).commonAncestorContainer)) return selection.getRangeAt(0).cloneRange();
+  if (bodyRange && body.contains(bodyRange.commonAncestorContainer)) return bodyRange.cloneRange();
+  const range = document.createRange();
+  range.selectNodeContents(body.lastElementChild || body);
+  range.collapse(false);
+  return range;
+}
+function pushEditorHistory() {
+  if (historyRestoring || !current) return;
+  const snapshot = editorSnapshot();
+  const entry = editorHistory[editorHistoryIndex];
+  if (entry && entry.html === snapshot.html) { entry.caret = snapshot.caret; return; }
+  editorHistory = editorHistory.slice(0, editorHistoryIndex + 1);
+  editorHistory.push(snapshot);
+  if (editorHistory.length > 120) editorHistory.shift();
+  editorHistoryIndex = editorHistory.length - 1;
+}
+function resetEditorHistory() {
+  historyMutationDepth = 0;
+  editorHistory = [editorSnapshot()];
+  editorHistoryIndex = 0;
+}
+function beginHistoryMutation() {
+  if (historyRestoring) return;
+  if (historyMutationDepth++ === 0) pushEditorHistory();
+}
+function endHistoryMutation() {
+  if (historyRestoring) return;
+  if (--historyMutationDepth <= 0) {
+    historyMutationDepth = 0;
+    pushEditorHistory();
+  }
+}
+function restoreEditorSnapshot(entry) {
+  if (!entry || !current) return;
+  historyRestoring = true;
+  try {
+    const body = $('note-body');
+    body.innerHTML = entry.html;
+    clearAttachmentUrls();
+    const range = rangeFromCaretSnapshot(entry.caret);
+    if (range) { focusRange(range); bodyRange = range.cloneRange(); }
+    else focusIn(body.lastElementChild || body, false);
+    saveEditorBody();
+    renderAttachments(current);
+  } finally {
+    historyRestoring = false;
+  }
+}
+function undoEditor() {
+  if (!current || historyRestoring) return;
+  pushEditorHistory();
+  if (editorHistoryIndex <= 0) return;
+  editorHistoryIndex--;
+  restoreEditorSnapshot(editorHistory[editorHistoryIndex]);
+}
+function redoEditor() {
+  if (!current || historyRestoring || editorHistoryIndex >= editorHistory.length - 1) return;
+  editorHistoryIndex++;
+  restoreEditorSnapshot(editorHistory[editorHistoryIndex]);
+}
+function runHistoryShortcut(redo) {
+  if (redo) redoEditor(); else undoEditor();
+}
+function topLevelElement(node, offset = 0, fromEnd = false) {
+  const body = $('note-body');
+  if (node === body) {
+    const children = [...body.childNodes];
+    const index = fromEnd ? Math.max(0, Math.min(offset - 1, children.length - 1)) : Math.min(offset, children.length - 1);
+    let child = children[index];
+    while (child && child.nodeType !== Node.ELEMENT_NODE) child = fromEnd ? child?.previousSibling : child?.nextSibling;
+    return child && child.nodeType === Node.ELEMENT_NODE ? child : null;
+  }
+  let current = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  while (current && current.parentElement !== body) current = current.parentElement;
+  return current && current.parentElement === body ? current : null;
+}
+function listItemAtRange(range) {
+  const body = $('note-body');
+  let node = range.startContainer;
+  if (node.nodeType !== Node.ELEMENT_NODE) node = node.parentElement;
+  const item = node?.closest('li');
+  return item && body.contains(item) ? item : null;
+}
+function rangeTextBefore(range, node) {
+  const before = document.createRange();
+  before.selectNodeContents(node);
+  before.setEnd(range.startContainer, range.startOffset);
+  return (before.toString() || '').replace(/[\u00a0\u200b]/g, '').trim();
+}
+function rangeHasContentAfter(range, node) {
+  const after = document.createRange();
+  after.selectNodeContents(node);
+  after.setStart(range.startContainer, range.startOffset);
+  const fragment = after.cloneContents();
+  for (const input of fragment.querySelectorAll('input')) input.remove();
+  return !!(fragment.textContent || '').replace(/[\u00a0\u200b]/g, '').trim() || !!fragment.querySelector('.rich-attachment, img');
+}
+function focusItemStart(item) {
+  if (!item) return;
+  const checkbox = item.querySelector(':scope > input[type="checkbox"]');
+  if (checkbox) {
+    const spacer = checkbox.nextSibling;
+    const caret = document.createRange();
+    if (spacer?.nodeType === Node.TEXT_NODE) caret.setStart(spacer, spacer.length);
+    else caret.setStartAfter(checkbox);
+    caret.collapse(true);
+    focusRange(caret);
+  } else focusIn(item, true);
+}
+function splitListForInsert(list, item, range, node) {
+  const items = [...list.children].filter(child => child.tagName === 'LI');
+  const index = items.indexOf(item);
+  const startNumber = list.tagName === 'OL' ? (Number(list.getAttribute('start')) || 1) : 1;
+  const beforeText = rangeTextBefore(range, item);
+  const afterContent = rangeHasContentAfter(range, item);
+  const trailing = [];
+  for (let next = item.nextSibling; next; next = next.nextSibling) trailing.push(next);
+  const makeList = (startIndex, children) => {
+    if (!children.length) return null;
+    const clone = list.cloneNode(false);
+    if (clone.tagName === 'OL') clone.start = startNumber + startIndex;
+    for (const child of children) clone.append(child);
+    return clone;
+  };
+  if (!beforeText && afterContent) {
+    if (index === 0) {
+      list.before(node);
+      focusItemStart(item);
+      return;
+    }
+    const following = list.cloneNode(false);
+    if (following.tagName === 'OL') following.start = startNumber + index;
+    following.append(item, ...trailing);
+    list.after(node, following);
+    focusItemStart(item);
+    return;
+  }
+  if (!afterContent) {
+    for (const sibling of trailing) sibling.remove();
+    const following = makeList(index + 1, trailing);
+    list.after(node);
+    if (following) node.after(following);
+    if (following) focusItemStart(following.firstChild);
+    else {
+      const paragraph = document.createElement('p');
+      node.after(paragraph);
+      focusIn(paragraph, false);
+    }
+    return;
+  }
+  // The caret is inside the item: split its content into two items.
+  for (const sibling of trailing) sibling.remove();
+  const checkbox = item.querySelector(':scope > input[type="checkbox"]');
+  const tail = document.createRange();
+  tail.selectNodeContents(item);
+  tail.setStart(range.startContainer, range.startOffset);
+  const remainder = tail.extractContents();
+  if (!item.textContent && !item.querySelector('br, input, img')) item.append(document.createElement('br'));
+  const nextItem = document.createElement('li');
+  if (checkbox) {
+    const nextCheckbox = document.createElement('input');
+    nextCheckbox.type = 'checkbox';
+    nextCheckbox.contentEditable = 'false';
+    nextItem.append(nextCheckbox, document.createTextNode('\u00a0'));
+  }
+  nextItem.append(remainder);
+  const following = makeList(index + 1, [nextItem, ...trailing]);
+  list.after(node);
+  if (following) node.after(following);
+  focusItemStart(following?.firstChild || nextItem);
+}
 function insertBlock(node) {
   if (!current) return;
   const body = $('note-body');
   const range = editorRange();
-  let block = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer : range.startContainer.parentElement;
-  while (block && block.parentElement !== body) block = block.parentElement;
-  if (block?.tagName === 'P' && !block.textContent.trim()) block.replaceWith(node);
-  else if (block) block.after(node);
-  else body.append(node);
-  const caret = document.createRange();
-  const nonEditable = node.matches('.rich-attachment');
-  const after = nonEditable ? document.createElement('p') : null;
-  if (after) node.after(after);
-  const target = after || node.querySelector('td, li') || node;
-  caret.selectNodeContents(target);
-  caret.collapse(target.tagName !== 'LI');
-  focusRange(caret);
-  saveEditorBody();
+  const item = listItemAtRange(range);
+  beginHistoryMutation();
+  try {
+    if (item) {
+      splitListForInsert(item.parentElement, item, range, node);
+      saveEditorBody();
+      return;
+    }
+    const block = topLevelElement(range.startContainer, range.startOffset, false);
+    if (block?.tagName === 'P' && !block.textContent.trim()) block.replaceWith(node);
+    else if (block) block.after(node);
+    else body.append(node);
+    const caret = document.createRange();
+    const nonEditable = node.matches('.rich-attachment');
+    const nextBlock = node.nextElementSibling;
+    if (nonEditable && nextBlock && nextBlock.matches('p, li, h1, h2, h3, h4, h5, h6, blockquote')) {
+      if (nextBlock.matches('li')) focusItemStart(nextBlock);
+      else {
+        caret.selectNodeContents(nextBlock);
+        caret.collapse(true);
+        focusRange(caret);
+      }
+    } else {
+      const after = nonEditable ? document.createElement('p') : null;
+      if (after) node.after(after);
+      const target = after || node.querySelector('td, li') || node;
+      caret.selectNodeContents(target);
+      caret.collapse(target.tagName !== 'LI');
+      focusRange(caret);
+    }
+    saveEditorBody();
+  } finally { endHistoryMutation(); }
 }
 function insertTask() {
+  if (!current) return;
+  const range = editorRange();
+  const currentItem = listItemAtRange(range);
+  if (currentItem) {
+    beginHistoryMutation();
+    try {
+      const item = document.createElement('li');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.contentEditable = 'false';
+      item.append(checkbox, document.createTextNode('\u00a0'));
+      currentItem.after(item);
+      const spacer = item.childNodes[1];
+      const caret = document.createRange();
+      caret.setStart(spacer, spacer.length);
+      caret.collapse(true);
+      focusRange(caret);
+      saveEditorBody();
+    } finally { endHistoryMutation(); }
+    return;
+  }
   const list = document.createElement('ul');
   const item = document.createElement('li');
   const checkbox = document.createElement('input');
@@ -1137,24 +1454,30 @@ function focusIn(node, atStart = false) {
   focusRange(caret);
 }
 function leaveStructuredBlock(item, preserveContent = false) {
-  const container = item.parentElement;
-  const following = container.cloneNode(false);
-  while (item.nextSibling) following.append(item.nextSibling);
-  const paragraph = document.createElement('p');
-  if (preserveContent) {
-    const checkbox = item.querySelector(':scope > input[type="checkbox"]');
-    if (checkbox) {
-      checkbox.remove();
-      if (item.firstChild?.nodeType === Node.TEXT_NODE && /^[\u00a0 ]/.test(item.firstChild.textContent)) item.firstChild.textContent = item.firstChild.textContent.slice(1);
+  beginHistoryMutation();
+  try {
+    const container = item.parentElement;
+    const containerStart = container.tagName === 'OL' ? (Number(container.getAttribute('start')) || 1) : 1;
+    const index = [...container.children].indexOf(item);
+    const following = container.cloneNode(false);
+    if (following.tagName === 'OL') following.start = containerStart + index + 1;
+    while (item.nextSibling) following.append(item.nextSibling);
+    const paragraph = document.createElement('p');
+    if (preserveContent) {
+      const checkbox = item.querySelector(':scope > input[type="checkbox"]');
+      if (checkbox) {
+        checkbox.remove();
+        if (item.firstChild?.nodeType === Node.TEXT_NODE && /^[\u00a0 ]/.test(item.firstChild.textContent)) item.firstChild.textContent = item.firstChild.textContent.slice(1);
+      }
+      while (item.firstChild) paragraph.append(item.firstChild);
     }
-    while (item.firstChild) paragraph.append(item.firstChild);
-  }
-  container.after(paragraph);
-  if (following.childNodes.length) paragraph.after(following);
-  item.remove();
-  if (!container.childNodes.length) container.remove();
-  focusIn(paragraph, preserveContent);
-  saveEditorBody();
+    container.after(paragraph);
+    if (following.childNodes.length) paragraph.after(following);
+    item.remove();
+    if (!container.childNodes.length) container.remove();
+    focusIn(paragraph, preserveContent);
+    saveEditorBody();
+  } finally { endHistoryMutation(); }
 }
 function handleStructuredEdit(event, action) {
   if (composingBody || event.isComposing || event.target.closest('input')) return;
@@ -1174,110 +1497,306 @@ function handleStructuredEdit(event, action) {
   if (action === 'backspace') {
     if (!atStart) return;
     event.preventDefault();
-    if (empty && item.previousElementSibling) {
-      const previous = item.previousElementSibling;
-      item.remove();
-      focusIn(previous);
-      saveEditorBody();
-    } else leaveStructuredBlock(item, !empty);
+    beginHistoryMutation();
+    try {
+      if (empty && item.previousElementSibling) {
+        const previous = item.previousElementSibling;
+        item.remove();
+        focusIn(previous);
+        saveEditorBody();
+      } else leaveStructuredBlock(item, !empty);
+    } finally { endHistoryMutation(); }
     return;
   }
   if (empty) {
     event.preventDefault();
-    leaveStructuredBlock(item);
+    beginHistoryMutation();
+    try { leaveStructuredBlock(item); } finally { endHistoryMutation(); }
     return;
   }
   event.preventDefault();
-  const tail = document.createRange();
-  tail.selectNodeContents(item);
-  if (checkbox && range.startContainer === item && range.startOffset === 0) tail.setStartAfter(checkbox);
-  else tail.setStart(range.startContainer, range.startOffset);
-  const remainder = tail.extractContents();
-  // An empty list item needs a line box so vertical caret movement can reach it.
-  if (!item.textContent && !item.querySelector('br, input, img')) item.append(document.createElement('br'));
-  const next = document.createElement(item.tagName.toLowerCase());
-  if (checkbox) {
-    const nextCheckbox = document.createElement('input');
-    nextCheckbox.type = 'checkbox';
-    nextCheckbox.contentEditable = 'false';
-    next.append(nextCheckbox, document.createTextNode('\u00a0'));
+  beginHistoryMutation();
+  try {
+    const tail = document.createRange();
+    tail.selectNodeContents(item);
+    const spacer = checkbox?.nextSibling;
+    if (checkbox && range.startContainer === item && range.startOffset <= 1) {
+      if (spacer?.nodeType === Node.TEXT_NODE) tail.setStart(spacer, spacer.length);
+      else tail.setStartAfter(checkbox);
+    } else tail.setStart(range.startContainer, range.startOffset);
+    const remainder = tail.extractContents();
+    // An empty list item needs a line box so vertical caret movement can reach it.
+    if (!item.textContent && !item.querySelector('br, input, img')) item.append(document.createElement('br'));
+    const next = document.createElement(item.tagName.toLowerCase());
+    if (checkbox) {
+      const nextCheckbox = document.createElement('input');
+      nextCheckbox.type = 'checkbox';
+      nextCheckbox.contentEditable = 'false';
+      if (atStart) {
+        nextCheckbox.checked = checkbox.checked;
+        checkbox.checked = false;
+      }
+      next.append(nextCheckbox, document.createTextNode('\u00a0'));
+    }
+    next.append(remainder);
+    item.after(next);
+    if (checkbox) {
+      const nextSpacer = next.childNodes[1];
+      const caret = document.createRange();
+      caret.setStart(nextSpacer, nextSpacer.length);
+      caret.collapse(true);
+      focusRange(caret);
+    } else focusIn(next, true);
+    saveEditorBody();
+  } finally { endHistoryMutation(); }
+}
+function selectedFormatUnits(range) {
+  const body = $('note-body');
+  const startBlock = topLevelElement(range.startContainer, range.startOffset, false);
+  const endBlock = topLevelElement(range.endContainer, range.endOffset, true);
+  if (!startBlock) return [];
+  const children = [...body.children];
+  const startIndex = children.indexOf(startBlock);
+  const endIndex = Math.max(startIndex, endBlock ? children.indexOf(endBlock) : startIndex);
+  if (startIndex < 0) return [];
+  const units = [];
+  const locateItem = (list, container, offset, isEnd) => {
+    const items = [...list.children].filter(child => child.tagName === 'LI');
+    if (!items.length) return -1;
+    if (container === list) {
+      const index = isEnd ? offset - 1 : offset;
+      return Math.max(0, Math.min(items.length - 1, index));
+    }
+    let node = container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement;
+    const item = node?.closest('li');
+    if (item && item.parentElement === list) return items.indexOf(item);
+    return isEnd ? items.length - 1 : 0;
+  };
+  const selectList = list => {
+    const items = [...list.children].filter(child => child.tagName === 'LI');
+    if (!items.length) return [];
+    let from = 0, to = items.length - 1;
+    if (range.collapsed) {
+      from = to = Math.max(0, locateItem(list, range.startContainer, range.startOffset, false));
+    } else {
+      if (list === startBlock) from = Math.max(0, locateItem(list, range.startContainer, range.startOffset, false));
+      if (list === endBlock) to = Math.min(items.length - 1, locateItem(list, range.endContainer, range.endOffset, true));
+    }
+    if (to < from) [from, to] = [to, from];
+    const startNumber = list.tagName === 'OL' ? (Number(list.getAttribute('start')) || 1) : 1;
+    return items.slice(from, to + 1).map((element, offset) => ({
+      kind: 'li', el: element, list, listTag: list.tagName, listStart: startNumber,
+      number: list.tagName === 'OL' ? startNumber + from + offset : 0,
+      indexInList: from + offset
+    }));
+  };
+  for (let index = startIndex; index <= Math.min(children.length - 1, endIndex); index++) {
+    const child = children[index];
+    if (child.tagName === 'OL' || child.tagName === 'UL') units.push(...selectList(child));
+    else if (child.matches('p, h1, h2, h3, h4, h5, h6, blockquote')) units.push({ kind: 'block', el: child });
   }
-  next.append(remainder);
-  item.after(next);
-  if (checkbox) {
-    const spacer = next.childNodes[1];
-    const caret = document.createRange();
-    caret.setStart(spacer, spacer.length);
-    caret.collapse(true);
-    focusRange(caret);
-  } else focusIn(next, true);
-  saveEditorBody();
+  return units;
+}
+function convertSelection(kind) {
+  const body = $('note-body');
+  const units = selectedFormatUnits(editorRange());
+  if (!units.length) return { focusTarget: null };
+  const targetTag = kind === 'unordered' ? 'UL' : kind === 'ordered' ? 'OL' : kind === 'quote' ? 'BLOCKQUOTE' : kind.toUpperCase();
+  const toggleOff = kind === 'quote'
+    ? units.every(unit => unit.kind === 'block' && unit.el.tagName === 'BLOCKQUOTE')
+    : /^h[1-6]$/.test(kind)
+      ? units.every(unit => unit.kind === 'block' && unit.el.tagName === targetTag)
+      : units.every(unit => unit.kind === 'li' && unit.listTag === targetTag);
+  const selectedByList = new Map();
+  const selectedBlocks = new Set();
+  const unitMap = new Map();
+  for (const unit of units) {
+    unitMap.set(unit.el, unit);
+    if (unit.kind === 'li') {
+      if (!selectedByList.has(unit.list)) selectedByList.set(unit.list, new Set());
+      selectedByList.get(unit.list).add(unit.el);
+    } else selectedBlocks.add(unit.el);
+  }
+  const entries = [];
+  for (const child of [...body.childNodes]) {
+    if (child.nodeType !== Node.ELEMENT_NODE) { entries.push({ node: child }); continue; }
+    const selectedItems = selectedByList.get(child);
+    if (selectedItems?.size) {
+      const items = [...child.children].filter(element => element.tagName === 'LI');
+      const startNumber = child.tagName === 'OL' ? (Number(child.getAttribute('start')) || 1) : 1;
+      let run = [], runStart = 0;
+      const flushRun = () => {
+        if (!run.length) return;
+        const clone = child.cloneNode(false);
+        if (clone.tagName === 'OL') clone.start = startNumber + runStart;
+        for (const item of run) clone.append(item);
+        entries.push({ node: clone });
+        run = [];
+      };
+      items.forEach((item, index) => {
+        if (selectedItems.has(item)) {
+          flushRun();
+          entries.push({ unit: unitMap.get(item) });
+        } else {
+          if (!run.length) runStart = index;
+          run.push(item);
+        }
+      });
+      flushRun();
+    } else if (selectedBlocks.has(child)) entries.push({ unit: unitMap.get(child) });
+    else entries.push({ node: child });
+  }
+  const inlineContentFrom = source => {
+    const fragment = document.createDocumentFragment();
+    if (source.tagName === 'LI') {
+      const checkbox = source.querySelector(':scope > input[type="checkbox"]');
+      let stripSpace = !!checkbox;
+      for (const child of [...source.childNodes]) {
+        if (child === checkbox) continue;
+        if (stripSpace) {
+          stripSpace = false;
+          if (child.nodeType === Node.TEXT_NODE && /^[\u00a0 ]/.test(child.textContent)) {
+            const rest = child.textContent.slice(1);
+            if (rest) fragment.append(document.createTextNode(rest));
+            continue;
+          }
+        }
+        fragment.append(child);
+      }
+    } else if (source.tagName === 'BLOCKQUOTE') {
+      const paragraphs = [...source.children].filter(child => child.tagName === 'P');
+      if (paragraphs.length) paragraphs.forEach((paragraph, index) => {
+        if (index) fragment.append(document.createElement('br'));
+        while (paragraph.firstChild) fragment.append(paragraph.firstChild);
+      });
+      else while (source.firstChild) fragment.append(source.firstChild);
+    } else while (source.firstChild) fragment.append(source.firstChild);
+    return fragment;
+  };
+  const paragraphFrom = source => {
+    const paragraph = document.createElement('p');
+    paragraph.append(inlineContentFrom(source));
+    if (!paragraph.firstChild) paragraph.append(document.createElement('br'));
+    return paragraph;
+  };
+  const output = [];
+  let openList = null;
+  let firstConverted = null;
+  const flushList = () => { if (openList) { output.push(openList); openList = null; } };
+  for (const entry of entries) {
+    if (!entry.unit) { flushList(); output.push(entry.node); continue; }
+    const unit = entry.unit;
+    const source = unit.el;
+    if (kind === 'unordered' || kind === 'ordered') {
+      if (toggleOff) {
+        flushList();
+        const paragraph = paragraphFrom(source);
+        if (!firstConverted) firstConverted = paragraph;
+        output.push(paragraph);
+      } else {
+        const item = unit.kind === 'li' ? source : document.createElement('li');
+        if (unit.kind !== 'li') item.append(inlineContentFrom(source));
+        if (!firstConverted) firstConverted = item;
+        if (!openList) {
+          openList = document.createElement(targetTag.toLowerCase());
+          if (openList.tagName === 'OL') openList.start = unit.kind === 'li' && unit.listTag === 'OL' && unit.number ? unit.number : 1;
+        }
+        openList.append(item);
+      }
+    } else if (kind === 'quote') {
+      flushList();
+      if (toggleOff) {
+        const paragraphs = [...source.children].filter(child => child.tagName === 'P');
+        if (paragraphs.length) {
+          if (!firstConverted) firstConverted = paragraphs[0];
+          output.push(...paragraphs);
+        } else {
+          const paragraph = paragraphFrom(source);
+          if (!firstConverted) firstConverted = paragraph;
+          output.push(paragraph);
+        }
+      } else {
+        const quote = document.createElement('blockquote');
+        const paragraph = document.createElement('p');
+        paragraph.append(inlineContentFrom(source));
+        if (!paragraph.firstChild) paragraph.append(document.createElement('br'));
+        quote.append(paragraph);
+        if (!firstConverted) firstConverted = paragraph;
+        output.push(quote);
+      }
+    } else {
+      flushList();
+      if (toggleOff) {
+        const paragraph = paragraphFrom(source);
+        if (!firstConverted) firstConverted = paragraph;
+        output.push(paragraph);
+      } else {
+        const heading = document.createElement(targetTag.toLowerCase());
+        heading.append(inlineContentFrom(source));
+        if (!heading.firstChild) heading.append(document.createElement('br'));
+        if (!firstConverted) firstConverted = heading;
+        output.push(heading);
+      }
+    }
+  }
+  flushList();
+  body.replaceChildren(...output);
+  return { focusTarget: firstConverted };
 }
 function applyFormat(kind) {
   if (!current) return;
   if (['bold', 'italic', 'underline', 'strike'].includes(kind)) {
     focusRange();
-    document.execCommand(kind === 'strike' ? 'strikeThrough' : kind);
-    saveEditorBody();
+    beginHistoryMutation();
+    try {
+      document.execCommand(kind === 'strike' ? 'strikeThrough' : kind);
+      saveEditorBody();
+    } finally { endHistoryMutation(); }
     return;
   }
   const body = $('note-body');
   const range = editorRange();
   const origin = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer : range.startContainer.parentElement;
-  let item = origin?.closest('li, blockquote > p');
+  const item = origin?.closest('li, blockquote > p');
   let block = origin;
   while (block && block.parentElement !== body) block = block.parentElement;
   if (!block || block.matches('.rich-attachment, table')) return;
   if (kind.startsWith('align-')) {
     const target = item?.matches('blockquote > p') ? item : block;
     if (!target.matches('p, h1, h2, h3, h4, h5, h6')) return;
-    if (kind === 'align-left') delete target.dataset.align;
-    else target.dataset.align = kind.slice(6);
-    focusIn(target);
-  } else if (kind === 'divider') {
-    const divider = document.createElement('hr');
-    const paragraph = document.createElement('p');
-    block.after(divider, paragraph);
-    focusIn(paragraph);
-  } else if (kind === 'quote') {
-    if (item?.matches('blockquote > p')) { leaveStructuredBlock(item, true); return; }
-    if (item?.matches('li')) { leaveStructuredBlock(item, true); return; }
-    const quote = document.createElement('blockquote');
-    const paragraph = document.createElement('p');
-    while (block.firstChild) paragraph.append(block.firstChild);
-    quote.append(paragraph);
-    block.replaceWith(quote);
-    focusIn(paragraph);
-  } else if (kind === 'unordered' || kind === 'ordered') {
-    const tag = kind === 'ordered' ? 'ol' : 'ul';
-    if (item?.matches('li')) {
-      if (item.parentElement.tagName.toLowerCase() === tag) { leaveStructuredBlock(item, true); return; }
-      const replacement = document.createElement(tag);
-      while (block.firstChild) replacement.append(block.firstChild);
-      block.replaceWith(replacement);
-      focusIn(item);
-    } else {
-      if (item?.matches('blockquote > p')) { leaveStructuredBlock(item, true); return; }
-      const list = document.createElement(tag);
-      const listItem = document.createElement('li');
-      while (block.firstChild) listItem.append(block.firstChild);
-      list.append(listItem);
-      block.replaceWith(list);
-      focusIn(listItem);
-    }
-  } else if (/^h[1-6]$/.test(kind)) {
-    if (item) { leaveStructuredBlock(item, true); return; }
-    const heading = document.createElement(block.tagName.toLowerCase() === kind ? 'p' : kind);
-    while (block.firstChild) heading.append(block.firstChild);
-    block.replaceWith(heading);
-    focusIn(heading);
+    beginHistoryMutation();
+    try {
+      if (kind === 'align-left') delete target.dataset.align;
+      else target.dataset.align = kind.slice(6);
+      focusIn(target);
+      saveEditorBody();
+    } finally { endHistoryMutation(); }
+    return;
   }
-  saveEditorBody();
+  if (kind === 'divider') {
+    beginHistoryMutation();
+    try {
+      const divider = document.createElement('hr');
+      const paragraph = document.createElement('p');
+      block.after(divider, paragraph);
+      focusIn(paragraph);
+      saveEditorBody();
+    } finally { endHistoryMutation(); }
+    return;
+  }
+  if (kind === 'quote' || kind === 'unordered' || kind === 'ordered' || /^h[1-6]$/.test(kind)) {
+    beginHistoryMutation();
+    try {
+      const { focusTarget } = convertSelection(kind);
+      if (focusTarget) focusIn(focusTarget, false);
+      saveEditorBody();
+    } finally { endHistoryMutation(); }
+  }
 }
 async function payloadFor(id) {
   let blob = await getBlob(db, id);
   if (!blob && server && token) {
-    blob = { id, ciphertext: await downloadBlob(server, token, id), localPending: false };
+    blob = { id, ciphertext: await downloadBlob(server, token, id, sessionSalt), localPending: false };
     await putBlobs(db, [blob]);
   }
   if (!blob) throw new Error('附件暂不可用');
@@ -1323,8 +1842,18 @@ async function renderAttachments(id) {
         card.setAttribute('role', 'button');
         card.setAttribute('aria-label', payload.kind === 'drawing' ? '绘图操作' : payload.kind === 'mindmap' ? '导图操作' : '图片操作');
         let pointerHandledAt = -Infinity;
-        card.onpointerdown = event => { event.preventDefault(); event.stopPropagation(); pointerHandledAt = performance.now(); showAttachmentActions(card, payload); };
-        card.onclick = event => { event.stopPropagation(); if (performance.now() - pointerHandledAt > 500) showAttachmentActions(card, payload); };
+        const ignoreCardPointer = event => event.target.closest('.attachment-caption-input, input, button, a, audio');
+        card.onpointerdown = event => {
+          if (ignoreCardPointer(event)) return;
+          event.preventDefault(); event.stopPropagation();
+          pointerHandledAt = performance.now();
+          showAttachmentActions(card, payload);
+        };
+        card.onclick = event => {
+          if (ignoreCardPointer(event)) return;
+          event.stopPropagation();
+          if (performance.now() - pointerHandledAt > 500) showAttachmentActions(card, payload);
+        };
       } else if (payload.kind === 'audio') {
         const label = document.createElement('span'); label.textContent = payload.name || '录音'; card.append(label);
         const player = document.createElement('audio');
@@ -1354,25 +1883,43 @@ function showAttachmentActions(card, payload) {
   actions.querySelector('[data-attachment-action="mindmap"]').hidden = payload.kind !== 'mindmap' || !payload.outline;
   const rect = card.getBoundingClientRect();
   const width = actions.offsetWidth || 290;
+  const height = actions.offsetHeight || 54;
+  const { offsetTop, visible, layoutHeight } = visibleViewport();
+  const viewTop = Math.max(8, offsetTop + 8);
+  const visibleBottom = Math.min(layoutHeight, offsetTop + visible) - 8;
+  const toolbar = [...document.querySelectorAll('#editor-toolbar, #format-toolbar')].find(element => !element.hidden);
+  const toolbarTop = toolbar ? toolbar.getBoundingClientRect().top : Infinity;
+  const viewBottom = Math.max(viewTop, Math.min(visibleBottom, toolbarTop > viewTop ? toolbarTop - 8 : visibleBottom));
   actions.style.left = Math.max(10, Math.min(rect.left, window.innerWidth - width - 10)) + 'px';
   const below = rect.bottom + 8;
-  const above = rect.top - actions.offsetHeight - 8;
-  actions.style.top = (below + actions.offsetHeight < window.innerHeight - 8 ? below : above >= 8 ? above : Math.max(8, window.innerHeight - actions.offsetHeight - 8)) + 'px';
+  const above = rect.top - height - 8;
+  const top = below + height <= viewBottom ? below : above >= viewTop ? above : Math.max(viewTop, viewBottom - height);
+  actions.style.top = Math.max(viewTop, Math.min(top, viewBottom - height)) + 'px';
 }
-async function replaceAttachmentPayload(card, payload) {
-  if (!card?.isConnected || !current) return;
-  const id = crypto.randomUUID();
-  await putBlobs(db, [{ id, ciphertext: await encryptValue(key, payload), localPending: true }]);
-  const name = (payload.name || '图片').replace(/[\]\n]/g, '_');
-  card.dataset.marker = `![${name}](surge-blob:${id})`;
-  card.dataset.blobId = id;
-  delete card.dataset.loaded;
-  card.classList.remove('image-attachment');
-  card.replaceChildren();
-  hideAttachmentActions();
-  await saveEditorBody();
-  await renderAttachments(current);
-  scheduleSync();
+function replaceAttachmentPayload(card, payload) {
+  const run = attachmentWriteQueue.catch(() => {}).then(async () => {
+    if (!card?.isConnected || !current) return;
+    const id = crypto.randomUUID();
+    await putBlobs(db, [{ id, ciphertext: await encryptValue(key, payload), localPending: true }]);
+    if (!card.isConnected || !current) return;
+    const name = (payload.name || '图片').replace(/[\]\n]/g, '_');
+    beginHistoryMutation();
+    let saving;
+    try {
+      card.dataset.marker = `![${name}](surge-blob:${id})`;
+      card.dataset.blobId = id;
+      delete card.dataset.loaded;
+      card.classList.remove('image-attachment');
+      card.replaceChildren();
+      hideAttachmentActions();
+      saving = saveEditorBody();
+    } finally { endHistoryMutation(); }
+    await saving;
+    await renderAttachments(current);
+    scheduleSync();
+  });
+  attachmentWriteQueue = run.catch(() => {});
+  return run;
 }
 async function storePayload(payload, noteId = current) {
   if (!noteId) return;
@@ -1389,12 +1936,23 @@ async function storePayload(payload, noteId = current) {
   scheduleSync();
   if (current === noteId) await renderAttachments(noteId);
 }
+async function readFileBytes(file) {
+  let lastError;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { return new Uint8Array(await file.arrayBuffer()); }
+    catch (error) {
+      lastError = error;
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 120));
+    }
+  }
+  throw lastError;
+}
 async function storeFile(file, kind) {
   if (!file) return;
   if (file.size > 5 * 1024 * 1024) { toast('单个文件不超过 5 MB'); return; }
   const noteId = current;
   try {
-    await storePayload({ kind, name: file.name || kind, mime: file.type || 'application/octet-stream', data: bytesToUrl(new Uint8Array(await file.arrayBuffer())) }, noteId);
+    await storePayload({ kind, name: file.name || kind, mime: file.type || 'application/octet-stream', data: bytesToUrl(await readFileBytes(file)) }, noteId);
   } catch (error) { toast(error.message || '附件保存失败'); }
 }
 function outlineToSvg(items) {
@@ -1680,6 +2238,18 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) naviga
 $('connect').onclick = migrateLegacy;
 $('enable-sync').onclick = connectSync;
 $('disable-sync').onclick = disableSync;
+$('reset-sync').onclick=()=>{
+  if(!server || server!==$('server').value.trim().replace(/\/$/,'') || token!==$('token').value.trim()) {
+    $('settings-error').textContent='请先确认当前连接，请勿同时更换服务器或访问令牌';
+    return;
+  }
+  $('reset-message').textContent=$('reset-result').textContent='';
+  $('reset-dialog').showModal();
+};
+$('reset-form').onsubmit=submitReset;
+$('reset-cancel').onclick=()=>$('reset-dialog').close();
+$('reset-dialog').oncancel=event=>{ if(resetting) event.preventDefault(); };
+$('reset-dialog').onclose=()=>$('reset-form').reset();
 $('passphrase').onkeydown = event => { if (event.key === 'Enter') $('connect').click(); };
 initializePreferences();
 function openPreference(kind) {
@@ -1855,7 +2425,10 @@ for (const id of ['show-format', 'hide-format']) {
 }
 $('show-format').onclick = () => { $('editor-toolbar').hidden = true; $('format-toolbar').hidden = false; };
 $('hide-format').onclick = () => { $('format-toolbar').hidden = true; $('editor-toolbar').hidden = false; };
-document.querySelectorAll('[data-format]').forEach(button => button.onclick = () => applyFormat(button.dataset.format));
+document.querySelectorAll('[data-format]').forEach(button => {
+  button.addEventListener('pointerdown', event => event.preventDefault());
+  button.onclick = () => applyFormat(button.dataset.format);
+});
 for (const [id, label] of backgrounds) {
   const button = document.createElement('button');
   button.type = 'button';
@@ -1881,17 +2454,50 @@ document.querySelectorAll('[data-attachment-action]').forEach(button => button.o
   const card = attachmentTarget, payload = attachmentPayload;
   if (!card || !payload || !card.isConnected) return;
   const action = button.dataset.attachmentAction;
+  if (action !== 'caption') {
+    const pending = card.querySelector('.attachment-caption-input');
+    if (pending) {
+      const caption = pending.value.trim();
+      pending.onblur = null;
+      try { if (pending.parentNode) pending.parentNode.removeChild(pending); } catch {}
+      if (caption !== (payload.caption || '')) {
+        payload.caption = caption;
+        await replaceAttachmentPayload(card, { ...payload });
+      }
+    }
+    await attachmentWriteQueue;
+  }
   hideAttachmentActions();
   if (action === 'caption') {
+    const existing = card.querySelector('.attachment-caption-input');
+    if (existing) { existing.focus(); return; }
     const input = document.createElement('input');
     input.className = 'attachment-caption-input';
     input.value = payload.caption || '';
     input.placeholder = '添加注释';
     input.setAttribute('aria-label', '图片注释');
+    let committed = false;
+    const removeInput = () => {
+      input.onblur = null;
+      try { if (input.parentNode) input.parentNode.removeChild(input); } catch {}
+    };
+    const commit = () => {
+      if (committed) return;
+      committed = true;
+      const caption = input.value.trim();
+      removeInput();
+      if (caption !== (payload.caption || '')) {
+        payload.caption = caption;
+        replaceAttachmentPayload(card, { ...payload });
+      }
+    };
     card.append(input);
     input.focus();
-    input.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); input.blur(); } };
-    input.onblur = () => { const caption = input.value.trim(); input.remove(); if (caption !== (payload.caption || '')) replaceAttachmentPayload(card, { ...payload, caption }); };
+    input.onkeydown = event => {
+      if (event.key === 'Enter') { event.preventDefault(); input.blur(); }
+      else if (event.key === 'Escape') { committed = true; removeInput(); }
+    };
+    input.onblur = commit;
   } else if (action === 'draw') openDrawingEditor(payload, card, current);
   else if (action === 'mindmap') openMindmapEditor(payload, card, current);
   else if (action === 'resize') {
@@ -1900,18 +2506,28 @@ document.querySelectorAll('[data-attachment-action]').forEach(button => button.o
     await replaceAttachmentPayload(card, { ...payload, scale: next });
     toast(`大小 ${Math.round(next * 100)}%`);
   } else if (action === 'copy') {
-    const clone = attachmentNode(card.dataset.marker);
-    const after = document.createElement('p');
-    card.after(clone, after);
-    const range = document.createRange(); range.selectNodeContents(after); range.collapse(true); focusRange(range);
-    await saveEditorBody();
+    beginHistoryMutation();
+    let saving;
+    try {
+      const clone = attachmentNode(card.dataset.marker);
+      const after = document.createElement('p');
+      card.after(clone, after);
+      const range = document.createRange(); range.selectNodeContents(after); range.collapse(true); focusRange(range);
+      saving = saveEditorBody();
+    } finally { endHistoryMutation(); }
+    await saving;
     await renderAttachments(current);
   } else if (action === 'delete') {
-    const after = card.nextElementSibling?.matches('p') ? card.nextElementSibling : document.createElement('p');
-    if (!after.isConnected) card.after(after);
-    card.remove();
-    const range = document.createRange(); range.selectNodeContents(after); range.collapse(true); focusRange(range);
-    await saveEditorBody();
+    beginHistoryMutation();
+    let saving;
+    try {
+      const after = card.nextElementSibling?.matches('p') ? card.nextElementSibling : document.createElement('p');
+      if (!after.isConnected) card.after(after);
+      card.remove();
+      const range = document.createRange(); range.selectNodeContents(after); range.collapse(true); focusRange(range);
+      saving = saveEditorBody();
+    } finally { endHistoryMutation(); }
+    await saving;
   }
 });
 $('trash-back').onclick = () => setView('all');
@@ -2032,6 +2648,9 @@ function applyMarkdownShortcut() {
     // Split other soft lines into separate paragraphs around the transformed line.
     const afterRange = document.createRange(); afterRange.setStart(caret.startContainer, caret.startOffset); afterRange.setEnd(block, block.childNodes.length);
     const after = afterRange.extractContents();
+    for (const child of [...after.childNodes]) {
+      if (child.nodeType === Node.TEXT_NODE && !child.textContent) child.remove();
+    }
     if (after.firstChild?.nodeName === 'BR') after.firstChild.remove();
     if (block.lastChild?.nodeName === 'BR') block.lastChild.remove();
     const replacement = document.createElement(list ? (/^\d/.test(list[1]) ? 'ol' : 'ul') : heading ? `h${heading[1].length}` : 'blockquote');
@@ -2041,7 +2660,7 @@ function applyMarkdownShortcut() {
     if (target !== replacement) replacement.append(target);
     block.after(replacement);
     if (after.childNodes.length) { const following = document.createElement('p'); following.append(after); replacement.after(following); }
-    if (!block.textContent && !block.querySelector('br, img, input')) block.remove();
+    if (!block.textContent.trim() && !block.querySelector('img, input, .rich-attachment')) block.remove();
     focusIn(target, true);
     return true;
   }
@@ -2055,7 +2674,7 @@ function applyMarkdownShortcut() {
 $('note-title').addEventListener('compositionstart', () => { composingTitle = true; });
 $('note-title').addEventListener('compositionend', event => { composingTitle = false; if (current) { if (draftId === current && event.target.value) { draftUntouched = false; $('create-mindmap-inline').hidden = true; } changeNote(current, 'title', event.target.value); } });
 $('note-body').addEventListener('compositionstart', () => { composingBody = true; });
-$('note-body').addEventListener('compositionend', () => { composingBody = false; if (draftId === current && $('note-body').textContent.trim()) { draftUntouched = false; $('create-mindmap-inline').hidden = true; } applyMarkdownShortcut(); saveEditorBody(); });
+$('note-body').addEventListener('compositionend', () => { composingBody = false; if (draftId === current && $('note-body').textContent.trim()) { draftUntouched = false; $('create-mindmap-inline').hidden = true; } applyMarkdownShortcut(); saveEditorBody(); pushEditorHistory(); });
 function removeHeadingAtStart(event) {
   if (composingBody || event.isComposing) return false;
   const selection = window.getSelection();
@@ -2068,27 +2687,56 @@ function removeHeadingAtStart(event) {
   before.setEnd(range.startContainer, range.startOffset);
   if (before.toString()) return false;
   event.preventDefault();
-  const paragraph = document.createElement('p');
-  while (heading.firstChild) paragraph.append(heading.firstChild);
-  heading.replaceWith(paragraph);
-  focusIn(paragraph, true);
-  saveEditorBody();
+  beginHistoryMutation();
+  try {
+    const paragraph = document.createElement('p');
+    while (heading.firstChild) paragraph.append(heading.firstChild);
+    heading.replaceWith(paragraph);
+    focusIn(paragraph, true);
+    saveEditorBody();
+  } finally { endHistoryMutation(); }
   return true;
 }
 $('note-body').addEventListener('keydown', event => {
+  if (event.target.closest('.attachment-caption-input')) return;
+  const modifier = event.metaKey || event.ctrlKey;
+  if (modifier && !event.altKey && event.key.toLowerCase() === 'z') {
+    event.preventDefault();
+    historyKeyHandled = true;
+    setTimeout(() => { historyKeyHandled = false; }, 0);
+    runHistoryShortcut(event.shiftKey);
+    return;
+  }
+  if (modifier && !event.altKey && event.key.toLowerCase() === 'y') {
+    event.preventDefault();
+    historyKeyHandled = true;
+    setTimeout(() => { historyKeyHandled = false; }, 0);
+    runHistoryShortcut(true);
+    return;
+  }
   if (event.key === 'Backspace' && removeHeadingAtStart(event)) return;
   if (event.key === 'Enter' && !event.shiftKey) handleStructuredEdit(event, 'enter');
   else if (event.key === 'Backspace') handleStructuredEdit(event, 'backspace');
 });
 $('note-body').addEventListener('beforeinput', event => {
-  if (event.inputType === 'insertParagraph') handleStructuredEdit(event, 'enter');
+  if (event.target.closest('.attachment-caption-input')) return;
+  if (event.inputType === 'historyUndo' || event.inputType === 'historyRedo') {
+    event.preventDefault();
+    if (historyKeyHandled) return;
+    runHistoryShortcut(event.inputType === 'historyRedo');
+  }
+  else if (event.inputType === 'insertParagraph') handleStructuredEdit(event, 'enter');
   else if (event.inputType === 'deleteContentBackward' && !removeHeadingAtStart(event)) handleStructuredEdit(event, 'backspace');
 });
 document.addEventListener('selectionchange', () => {
   const selection = window.getSelection();
   if (selection.rangeCount && $('note-body').contains(selection.anchorNode)) bodyRange = selection.getRangeAt(0).cloneRange();
 });
-$('note-body').addEventListener('change', event => { if (event.target.matches('input[type="checkbox"]')) saveEditorBody(); });
+$('note-body').addEventListener('change', event => {
+  if (!event.target.matches('input[type="checkbox"]')) return;
+  saveEditorBody();
+  pushEditorHistory();
+});
 // Browsers otherwise paste or drop a raw <img> into the note. That image
 // cannot be resized and disappears as soon as the markdown is saved, so turn
 // clipboard and dropped files into encrypted attachments instead.
@@ -2101,7 +2749,7 @@ const imageSourceFiles = data => {
   const html = data?.getData?.('text/html') || '';
   if (!html) return [];
   const sources = [...new DOMParser().parseFromString(html, 'text/html').querySelectorAll('img')]
-    .map(image => image.getAttribute('src') || '').filter(source => /^data:image\//.test(source));
+    .map(image => image.getAttribute('src') || '').filter(source => /^(?:data:image\/|blob:)/.test(source));
   return sources.map((source, index) => ({ source, index }));
 };
 async function storePastedImages(files, sources) {
@@ -2113,14 +2761,54 @@ async function storePastedImages(files, sources) {
     } catch (error) { console.warn(error); }
   }
 }
+function insertPlainTextAtCaret(text) {
+  if (!text) return;
+  const range = editorRange();
+  focusRange(range);
+  let inserted = false;
+  try { inserted = document.execCommand('insertText', false, text); } catch { inserted = false; }
+  if (!inserted) {
+    range.deleteContents();
+    const fragment = document.createDocumentFragment();
+    text.split(/\r?\n/).forEach((line, index) => {
+      if (index) fragment.append(document.createElement('br'));
+      if (line) fragment.append(document.createTextNode(line));
+    });
+    const last = fragment.lastChild;
+    range.insertNode(fragment);
+    const caret = document.createRange();
+    if (last?.nodeType === Node.TEXT_NODE) caret.setStart(last, last.length);
+    else if (last) caret.setStartAfter(last);
+    else caret.collapse(true);
+    caret.collapse(true);
+    focusRange(caret);
+  }
+  const selection = window.getSelection();
+  if (selection?.rangeCount && $('note-body').contains(selection.anchorNode)) bodyRange = selection.getRangeAt(0).cloneRange();
+  saveEditorBody();
+  pushEditorHistory();
+}
+function caretRangeFromPoint(x, y) {
+  let range = null;
+  if (document.caretRangeFromPoint) range = document.caretRangeFromPoint(x, y);
+  else if (document.caretPositionFromPoint) {
+    const position = document.caretPositionFromPoint(x, y);
+    if (position) {
+      range = document.createRange();
+      range.setStart(position.offsetNode, position.offset);
+      range.collapse(true);
+    }
+  }
+  return range && $('note-body').contains(range.startContainer) ? range : null;
+}
 $('note-body').addEventListener('paste', event => {
+  if (event.target.closest('.attachment-caption-input')) return;
   const files = attachmentFiles(event.clipboardData);
   const sources = files.length ? [] : imageSourceFiles(event.clipboardData);
   if (!files.length && !sources.length) return;
-  // Keep the browser's rich-text paste when the clipboard also carries real
-  // text; a screenshot or copied image has no plain text.
-  if ((event.clipboardData?.getData('text/plain') || '').trim()) return;
   event.preventDefault();
+  const text = event.clipboardData?.getData('text/plain') || '';
+  if (text) insertPlainTextAtCaret(text);
   storePastedImages(files, sources);
 });
 $('editor').addEventListener('dragover', event => {
@@ -2134,13 +2822,24 @@ $('editor').addEventListener('drop', event => {
   const sources = files.length ? [] : imageSourceFiles(event.dataTransfer);
   if (!files.length && !sources.length) return;
   event.preventDefault();
+  const dropRange = caretRangeFromPoint(event.clientX, event.clientY);
+  if (dropRange) {
+    focusRange(dropRange);
+    bodyRange = dropRange.cloneRange();
+  }
   storePastedImages(files, sources);
 });
 // Never let a stray file drop replace the app with the dropped document.
 window.addEventListener('dragover', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault(); });
 window.addEventListener('drop', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault(); });
 $('note-title').oninput = event => { if (!composingTitle && /[\r\n]/.test(event.target.value)) event.target.value = event.target.value.replace(/[\r\n]+/g, ' '); resizeNoteTitle(); if (current && !composingTitle) { if (draftId === current && event.target.value) { draftUntouched = false; $('create-mindmap-inline').hidden = true; } changeNote(current, 'title', event.target.value); } };
-$('note-body').oninput = () => { if (current && !composingBody) { if (draftId === current && $('note-body').textContent.trim()) { draftUntouched = false; $('create-mindmap-inline').hidden = true; } applyMarkdownShortcut(); saveEditorBody(); } };
+$('note-body').oninput = event => {
+  if (!current || composingBody || event?.target?.closest?.('.attachment-caption-input')) return;
+  if (draftId === current && $('note-body').textContent.trim()) { draftUntouched = false; $('create-mindmap-inline').hidden = true; }
+  applyMarkdownShortcut();
+  saveEditorBody();
+  pushEditorHistory();
+};
 $('note-folder').onclick = openNoteFolderDialog;
 $('note-folder-close').onclick = () => $('note-folder-dialog').close();
 $('note-folder-dialog').onclick = event => { if (event.target === $('note-folder-dialog')) $('note-folder-dialog').close(); };
@@ -2166,7 +2865,7 @@ for (const input of ['image', 'camera', 'file', 'audio']) {
   };
 }
 document.querySelectorAll('[data-insert]').forEach(button => {
-  button.addEventListener('pointerdown', event => { if (['image', 'drawing', 'mindmap'].includes(button.dataset.insert)) event.preventDefault(); });
+  button.addEventListener('pointerdown', event => event.preventDefault());
   button.onclick = () => {
     const action = button.dataset.insert;
     if (['image', 'drawing', 'mindmap'].includes(action)) document.activeElement?.blur();
@@ -2240,7 +2939,7 @@ $('mindmap-dialog').addEventListener('close', () => {
 $('mindmap-dialog').addEventListener('cancel', event => { event.preventDefault(); closeMindmapEditor(); });
 const canvas = $('drawing-canvas');
 const context = canvas.getContext('2d');
-let drawing = false, drawingTool = 'pencil', drawingTarget = null, drawingHistory = [], drawingHistoryIndex = -1, drawingRestoring = false;
+let drawing = false, drawingTool = 'pencil', drawingTarget = null, drawingSource = null, drawingHistory = [], drawingHistoryIndex = -1, drawingRestoring = false;
 function setDrawingPopover(name = null) {
   for (const type of ['color', 'size']) {
     const shown = name === type;
@@ -2297,6 +2996,7 @@ async function openDrawingEditor(payload = null, card = null, noteId = current) 
   if (!noteId) return;
   document.activeElement?.blur();
   drawingTarget = card ? { card, noteId, payload } : null;
+  drawingSource = null;
   setDrawingTool('pencil');
   setDrawingColor($('drawing-color').value);
   await new Promise(resolve => setTimeout(resolve, 160));
@@ -2316,9 +3016,13 @@ async function openDrawingEditor(payload = null, card = null, noteId = current) 
       const image = new Image();
       image.src = url;
       await image.decode();
-      const ratio = Math.min(canvas.width / image.width, canvas.height / image.height);
-      const width = image.width * ratio, height = image.height * ratio;
-      context.drawImage(image, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
+      const naturalWidth = image.naturalWidth || image.width;
+      const naturalHeight = image.naturalHeight || image.height;
+      const ratio = Math.min(canvas.width / naturalWidth, canvas.height / naturalHeight);
+      const width = naturalWidth * ratio, height = naturalHeight * ratio;
+      const x = (canvas.width - width) / 2, y = (canvas.height - height) / 2;
+      context.drawImage(image, x, y, width, height);
+      drawingSource = { width: naturalWidth, height: naturalHeight, rect: { x, y, width, height } };
     } catch { toast('绘图加载失败'); }
     finally { URL.revokeObjectURL(url); }
   }
@@ -2372,17 +3076,41 @@ $('drawing-redo').onclick = () => restoreDrawing(drawingHistoryIndex + 1);
 $('drawing-clear').onclick = () => { context.globalAlpha = 1; context.fillStyle = '#fff'; context.fillRect(0, 0, canvas.width, canvas.height); snapshotDrawing(); };
 $('drawing-cancel').onclick = closeDrawingEditor;
 $('drawing-save').onclick = async () => {
-  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-  if (!blob) { toast('绘图保存失败'); return; }
-  if (blob.size > 5 * 1024 * 1024) { toast('绘图超过 5 MB'); return; }
   const noteId = drawingTarget?.noteId || current;
   if (current !== noteId) { toast('请重新打开笔记'); return; }
+  if (drawingTarget && drawingHistoryIndex === 0) { $('drawing-dialog').close(); return; }
   $('drawing-save').disabled = true;
   try {
+    let exportCanvas = canvas;
+    if (drawingTarget && drawingSource) {
+      const scale = Math.min(1, 1800 / drawingSource.width, 2400 / drawingSource.height);
+      const width = Math.max(1, Math.round(drawingSource.width * scale));
+      const height = Math.max(1, Math.round(drawingSource.height * scale));
+      exportCanvas = document.createElement('canvas');
+      exportCanvas.width = width;
+      exportCanvas.height = height;
+      const exportContext = exportCanvas.getContext('2d');
+      exportContext.fillStyle = '#fff';
+      exportContext.fillRect(0, 0, width, height);
+      const source = drawingSource.rect;
+      exportContext.drawImage(canvas, source.x, source.y, source.width, source.height, 0, 0, width, height);
+    }
+    const blob = await new Promise(resolve => exportCanvas.toBlob(resolve, 'image/png'));
+    if (!blob) { toast('绘图保存失败'); return; }
+    if (blob.size > 5 * 1024 * 1024) { toast('绘图超过 5 MB'); return; }
     const data = bytesToUrl(new Uint8Array(await blob.arrayBuffer()));
     if (drawingTarget && !drawingTarget.card.isConnected) throw new Error('请重新打开笔记');
     if (drawingTarget) {
-      await replaceAttachmentPayload(drawingTarget.card, { kind: 'drawing', name: '绘图.png', mime: 'image/png', data, caption: drawingTarget.payload?.caption || '', scale: drawingTarget.payload?.scale || 1 });
+      const original = drawingTarget.payload || {};
+      await replaceAttachmentPayload(drawingTarget.card, {
+        ...original,
+        kind: original.kind || 'drawing',
+        name: original.name || '绘图.png',
+        mime: 'image/png',
+        data,
+        caption: original.caption || '',
+        scale: original.scale || 1
+      });
     } else await storePayload({ kind: 'drawing', name: '绘图.png', mime: 'image/png', data }, noteId);
     $('drawing-dialog').close();
   } catch (error) { toast(error.message || '绘图保存失败'); }

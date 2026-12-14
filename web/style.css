@@ -574,3 +574,12 @@ html[data-theme="dark"] .preference-sheet header button { background: #3a3f45; c
 html[data-theme="dark"] .preference-handle { background: #5e6268; }
 html[data-theme="dark"] .preference-option[aria-checked="true"] { background: #51452b; }
 html[data-theme="dark"] .preference-current { color: #b1b4b9; }
+
+#reset-dialog { overflow-y:auto; }
+#reset-dialog label, #reset-dialog p, #reset-result { display:block; margin:12px 0; font-size:14px; line-height:1.55; }
+#reset-dialog input[type=password] { margin-top:5px; }
+#reset-dialog .reset-check { display:flex; gap:8px; align-items:flex-start; }
+#reset-dialog .reset-check input { width:auto; margin:4px 0 0; flex:none; }
+#reset-dialog :disabled { opacity:.6; cursor:wait; }
+#reset-message { font-weight:600; }
+#reset-result:empty, #reset-message:empty { display:none; }

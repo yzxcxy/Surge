@@ -15,7 +15,7 @@ jobs:
       - run: npm test
       - run: npm ci
         working-directory: obsidian
-      - run: npx tsc --noEmit && npm run build
+      - run: npx tsc --noEmit && npm test && npm run build
         working-directory: obsidian
   android-debug:
     runs-on: ubuntu-latest

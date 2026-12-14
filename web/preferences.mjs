@@ -1,4 +1,13 @@
 const translations = {
+  '重置同步口令':'Reset sync passphrase', '确认重置':'Confirm reset', '新口令（至少 8 个字符）':'New passphrase (at least 8 characters)', '再次输入新口令':'Repeat new passphrase',
+  '本机会重新加密笔记、历史记录和附件。请先备份服务端数据，暂停其他设备的编辑，并保持联网。':'This device will re-encrypt notes, history and attachments. Back up the server first, pause edits on other devices and stay online.',
+  '我已保存新口令，知道其他设备需要重新连接。':'I saved my new passphrase and understand that other devices must reconnect.',
+  '两次口令不一致':'The passphrases do not match.', '请设置至少 8 个字符的新口令':'Use at least 8 characters.', '请等待当前同步完成后重试':'Wait for sync to finish and retry.',
+  '正在同步并检查本机数据…':'Syncing and checking local data…', '正在切换同步口令…':'Changing sync passphrase…', '请先升级 Surge Docker 服务端':'Update the Surge Docker server first.',
+  '同步口令已变更，请在设置中输入新口令并重新连接':'Passphrase changed. Enter the new one in Settings to reconnect.',
+  '同步未完成，请检查网络和同步设置后重试':'Sync did not finish. Check your network and sync settings and try again.',
+  '发现缺失的附件，已停止重置':'Missing attachment. Reset stopped.', '无法解密全部数据，已停止重置。请保留本机数据。':'Some data could not be decrypted. Reset stopped. Keep your local data.',
+
   '打开旧笔记':'Open old notes', '输入一次旧口令，完成迁移':'Enter your old passphrase to migrate your notes', '旧加密口令':'Old encryption passphrase', '迁移并打开':'Migrate and open',
   '笔记':'Notes', '全部笔记':'All notes', '分类':'Categories', '新建分类':'New category', '新建分类…':'New category…', '离线可用':'Available offline', '仅本机':'On this device', '连接设置':'Connection settings', '立即同步':'Sync now', '设置':'Settings', '返回笔记':'Back to notes', '清空回收站':'Empty trash', '新建笔记':'New note', '搜索笔记':'Search notes', '搜索待办':'Search tasks', '切换列表和宫格':'Toggle list and grid', '切换为宫格':'Switch to grid', '切换为列表':'Switch to list', '分类筛选':'Filter categories', '还没有笔记':'No notes yet', '还没有待办':'No tasks yet', '取消选择':'Cancel selection', '置顶':'Pin', '取消置顶':'Unpin', '移动到':'Move to', '恢复':'Restore', '删除':'Delete', '彻底删除':'Delete permanently', '内容类型':'Content type', '待办':'Tasks', '选择分类':'Select categories', '编辑':'Edit',
   '返回':'Back', '已保存在本机':'Saved on this device', '笔记背景':'Note background', '更多操作':'More actions', '标题':'Title', '内容':'Content', '开始记录…':'Start writing…', '创建思维笔记':'Create mind map', '插入内容':'Insert', '图片':'Image', '录音':'Recording', '绘图':'Drawing', '思维导图':'Mind map', '附件':'Attachment', '文字格式':'Formatting', '一级标题':'Heading 1', '二级标题':'Heading 2', '三级标题':'Heading 3', '粗体':'Bold', '斜体':'Italic', '下划线':'Underline', '删除线':'Strikethrough', '无序列表':'Bulleted list', '序号列表':'Numbered list', '引用':'Quote', '分割线':'Divider', '左对齐':'Align left', '居中对齐':'Align center', '右对齐':'Align right', '表格':'Table', '返回插入工具':'Back to insert tools', '选择笔记背景':'Choose note background', '图片操作':'Image actions', '注释':'Caption', '绘画':'Draw', '调整大小':'Resize', '复制':'Copy', '编辑导图':'Edit mind map', '删除图片':'Delete image', '历史版本':'Version history', '移至回收站':'Move to trash', '恢复笔记':'Restore note', '返回编辑':'Back to editor',
@@ -17,7 +26,7 @@ function translateValue(value, original) {
   const trimmed = original.trim();
   let translated = language === 'en' ? translations[trimmed] : trimmed;
   if (!translated && language === 'en') {
-    translated = trimmed.replace(/^(\d+) 条笔记$/, (_, n) => `${n} ${n === '1' ? 'note' : 'notes'}`).replace(/^(\d+) 组待办$/, (_, n) => `${n} ${n === '1' ? 'task list' : 'task lists'}`).replace(/^(\d+) 项内容$/, (_, n) => `${n} ${n === '1' ? 'item' : 'items'}`).replace(/^已选 (\d+) 项$/, '$1 selected');
+    translated = trimmed.replace(/^正在校验并迁移笔记历史 · /,'Verifying and migrating history · ').replace(/^正在校验并迁移附件 · /,'Verifying and migrating attachments · ').replace(/^已重置同步口令，校验了 (\d+) 条历史记录和 (\d+) 个附件。其他设备请使用新口令重新连接。$/, 'Passphrase reset. Verified $1 history entries and $2 attachments. Reconnect other devices with the new passphrase.').replace(/^(\d+) 条笔记$/, (_, n) => `${n} ${n === '1' ? 'note' : 'notes'}`).replace(/^(\d+) 组待办$/, (_, n) => `${n} ${n === '1' ? 'task list' : 'task lists'}`).replace(/^(\d+) 项内容$/, (_, n) => `${n} ${n === '1' ? 'item' : 'items'}`).replace(/^已选 (\d+) 项$/, '$1 selected');
   }
   return translated && trimmed ? original.replace(trimmed, translated) : value;
 }

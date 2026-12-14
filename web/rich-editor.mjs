@@ -182,7 +182,10 @@ export function renderMarkdown(source, root) {
           checkbox.contentEditable = 'false';
           li.append(checkbox, document.createTextNode(' '));
           appendInline(li, task[2]);
-        } else appendInline(li, value);
+        } else {
+          appendInline(li, value);
+          if (!li.firstChild) li.append(document.createElement('br'));
+        }
         while (i < lines.length && /^ {2,}\S/.test(lines[i]) && !/^\s*(?:[-*]|\d+\.)\s/.test(lines[i])) {
           li.append(document.createElement('br'));
           appendInline(li, lines[i++].trimStart());

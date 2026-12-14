@@ -74,10 +74,23 @@
           <label>同步口令<input id="sync-passphrase" type="password" autocomplete="new-password"></label>
           <button id="enable-sync" class="primary">连接并同步</button>
           <button id="disable-sync" class="text-button" hidden>关闭同步</button>
+          <button id="reset-sync" class="text-button" type="button" hidden>重置同步口令</button>
+          <p id="reset-result" role="status"></p>
           <p id="settings-error" class="error"></p>
         </div></details>
       </div>
     </section>
+    <dialog id="reset-dialog" class="entry-dialog" aria-labelledby="reset-heading">
+      <form id="reset-form">
+        <h2 id="reset-heading">重置同步口令</h2>
+        <p>本机会重新加密笔记、历史记录和附件。请先备份服务端数据，暂停其他设备的编辑，并保持联网。</p>
+        <label>新口令（至少 8 个字符）<input id="reset-new" type="password" required minlength="8" autocomplete="new-password"></label>
+        <label>再次输入新口令<input id="reset-confirm" type="password" required autocomplete="new-password"></label>
+        <label class="reset-check"><input type="checkbox" required>我已保存新口令，知道其他设备需要重新连接。</label>
+        <p id="reset-message" role="status"></p>
+        <div class="dialog-actions"><button type="button" id="reset-cancel">取消</button><button type="submit">确认重置</button></div>
+      </form>
+    </dialog>
     <dialog id="preference-dialog" class="preference-dialog" aria-labelledby="preference-dialog-title"><div class="preference-sheet"><div class="preference-handle" aria-hidden="true"></div><header><h2 id="preference-dialog-title"></h2><button id="preference-close" type="button" aria-label="关闭">×</button></header><div id="preference-options" class="preference-options" role="radiogroup"></div></div></dialog>
     <dialog id="note-folder-dialog" class="preference-dialog" aria-labelledby="note-folder-dialog-title"><div class="preference-sheet"><div class="preference-handle" aria-hidden="true"></div><header><h2 id="note-folder-dialog-title">分类</h2><button id="note-folder-close" type="button" aria-label="关闭">×</button></header><div id="note-folder-options" class="preference-options folder-options" role="radiogroup" aria-label="分类"></div><button id="note-folder-create" class="preference-option folder-create" type="button">＋ 新建分类</button></div></dialog>
     <dialog id="folder-dialog" class="entry-dialog"><form><h2 id="folder-dialog-title">新建分类</h2><input id="folder-name" maxlength="80" placeholder="分类名称" aria-label="分类名称"><p id="folder-error" class="error"></p><div class="dialog-actions"><button id="folder-cancel" type="button">取消</button><button id="folder-save" type="submit">保存</button></div></form></dialog>

@@ -41,19 +41,29 @@ export async function allBlobs(db) { return requestResult(db.transaction('blobs'
 export async function putBlobs(db, blobs) {
   return new Promise((resolve, reject) => { const tx = db.transaction('blobs', 'readwrite'); for (const blob of blobs) tx.objectStore('blobs').put(blob); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
 }
-export async function replaceVault(db, ops, metas, blobs = null) {
+export async function replaceVault(db, ops, metas, blobs = null, expected = null) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(blobs ? ['ops', 'meta', 'blobs'] : ['ops', 'meta'], 'readwrite');
-    const store = tx.objectStore('ops');
-    store.clear();
-    for (const op of ops) store.put(op);
-    if (blobs) {
-      const blobStore = tx.objectStore('blobs');
-      blobStore.clear();
-      for (const blob of blobs) blobStore.put(blob);
-    }
-    for (const [name, value] of Object.entries(metas)) tx.objectStore('meta').put(value, name);
+    const store = tx.objectStore('ops'), meta=tx.objectStore('meta');
     tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('本机数据已变化'));
+    function replace() {
+      try {
+        store.clear();
+        for (const op of ops) store.put(op);
+        if (blobs) {
+          const blobStore = tx.objectStore('blobs');
+          blobStore.clear();
+          for (const blob of blobs) blobStore.put(blob);
+        }
+        for (const [name, value] of Object.entries(metas)) meta.put(value, name);
+      } catch { tx.abort(); }
+    }
+    if(!expected) return replace();
+    const count=store.count(), attachments=tx.objectStore('blobs').count(), salt=meta.get('salt');
+    salt.onsuccess=()=>{
+      if(count.result!==expected.ops || attachments.result!==expected.blobs || salt.result!==expected.salt) tx.abort();
+      else replace();
+    };
   });
 }

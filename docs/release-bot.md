@@ -112,11 +112,17 @@ node scripts/deploy-surge.mjs --version <version>
 **sudo 权限说明：** 当前 NAS 上的 `FQCAdmin` 没有免密 sudo，也没有加入 docker 组。如果 `deploy-surge.mjs` 报 SSH preflight 失败，不要尝试猜测或保存密码；直接报告阻塞，并请所有者在飞牛终端执行：
 
 ```sh
-cd /fs/1000/nfs/resources/Surge
-sudo python3 ./surge-upgrade-<version>.py
+sudo python3 /fs/1000/nfs/resources/Surge/surge-upgrade-<version>.py
 ```
 
-或者由所有者配置只允许该升级脚本的免密 sudo 后重试。升级脚本会自动备份 `/data` 到 `surge-backups/`，失败时不会自动重启旧容器。
+或者由所有者一次性配置只允许升级脚本的免密 sudo 后重试：
+
+```sh
+echo 'FQCAdmin ALL=(root) NOPASSWD: /usr/bin/python3 /fs/1000/nfs/resources/Surge/surge-upgrade-*.py' | sudo tee /etc/sudoers.d/surge-release
+sudo chmod 440 /etc/sudoers.d/surge-release
+```
+
+升级脚本会自动备份 `/data` 到 `surge-backups/`，失败时不会自动重启旧容器。
 
 ## 6. 发布结果
 

@@ -49,8 +49,9 @@ function main() {
   if (!existsSync(join(LOCAL_RELEASE_DIR, scriptName)) || !existsSync(join(LOCAL_RELEASE_DIR, archiveName))) {
     throw new Error(`Missing ${scriptName} or ${archiveName} in ${LOCAL_RELEASE_DIR}; run scripts/package-release.mjs first`);
   }
-  const upgradeCommand = `cd ${shellQuote(remoteDir)} && sudo -n python3 ${shellQuote('./' + scriptName)}${options.container ? ` --container ${shellQuote(options.container)}` : ''}`;
-  const checkCommand = `cd ${shellQuote(remoteDir)} && test -f ${shellQuote(scriptName)} && test -f ${shellQuote(archiveName)} && sudo -n python3 ${shellQuote('./' + scriptName)} --help >/dev/null`;
+  const remoteScript = `${remoteDir}/${scriptName}`;
+  const upgradeCommand = `sudo -n /usr/bin/python3 ${shellQuote(remoteScript)}${options.container ? ` --container ${shellQuote(options.container)}` : ''}`;
+  const checkCommand = `test -f ${shellQuote(`${remoteDir}/${archiveName}`)} && test -f ${shellQuote(remoteScript)} && sudo -n /usr/bin/python3 ${shellQuote(remoteScript)} --help >/dev/null`;
   const manual = `ssh -p ${port} -i ${key} ${host}`;
   if (options.dryRun) {
     console.log(`ssh -o BatchMode=yes -p ${port} -i ${key} ${host} ${shellQuote(upgradeCommand)}`);

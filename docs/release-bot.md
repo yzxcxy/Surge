@@ -74,7 +74,7 @@ gh release create "v$VERSION" "dist/surge-android-v$VERSION.apk" --title "Surge 
 
 ## 4. Docker 镜像打包到 NFS
 
-需要先启动 Docker Desktop 并确认 `docker info` 可用。镜像版本按日期 `YYYY.MM.DD`（同一天已有产物会自动使用 `YYYY.MM.DD-HHMM`）。
+需要先启动 Docker Desktop 并确认 `docker info` 可用；若不可用先执行 `open -a Docker` 并等待其就绪。镜像版本按日期 `YYYY.MM.DD`（同一天已有产物会自动使用 `YYYY.MM.DD-HHMM`）。
 
 ```sh
 cd /Users/fqc/project/Surge

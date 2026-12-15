@@ -50,6 +50,7 @@ const previewBody = value => editableBody(value)
 const mindmapPreview = value => value.split('\n').filter(line => /^\s*-\s/.test(line)).slice(0, 3).map(line => line.replace(/^\s*-\s*/, '')).join(' · ');
 const gridIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>';
 const listIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h16M4 19h16"/></svg>';
+const chevronIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 const backgrounds = [
   ['paper', '白纸'], ['warm', '米色'], ['rose', '浅粉'], ['sage', '浅绿'], ['sky', '浅蓝'], ['lavender', '浅紫']
 ];
@@ -370,10 +371,12 @@ function render() {
     progress.className = 'todo-progress';
     progress.textContent = `${done} / ${items.length}`;
     progress.hidden = !checklist;
+    const expanded = todoExpanded.has(note.id);
     const expand = document.createElement('button');
     expand.className = 'todo-expand';
-    expand.setAttribute('aria-label', todoExpanded.has(note.id) ? '收起待办' : '展开待办');
-    expand.textContent = todoExpanded.has(note.id) ? '⌃' : '⌄';
+    expand.setAttribute('aria-label', expanded ? '收起待办' : '展开待办');
+    expand.setAttribute('aria-expanded', String(expanded));
+    expand.innerHTML = chevronIcon;
     expand.hidden = !checklist;
     expand.onclick = () => { todoExpanded.has(note.id) ? todoExpanded.delete(note.id) : todoExpanded.add(note.id); render(); };
     head.append(all, title, progress, expand);
@@ -403,7 +406,7 @@ function render() {
   if (completedTodos.length) {
     const toggle = document.createElement('button');
     toggle.className = 'todo-completed-toggle';
-    toggle.textContent = `${completedTodosOpen ? '⌃' : '⌄'}  已完成 ${completedTodos.length}`;
+    toggle.innerHTML = `${chevronIcon}<span>已完成 ${completedTodos.length}</span>`;
     toggle.setAttribute('aria-expanded', String(completedTodosOpen));
     toggle.onclick = () => { completedTodosOpen = !completedTodosOpen; render(); };
     completedSection.append(toggle);
@@ -624,9 +627,22 @@ function createMindmap() {
   current = id;
   openMindmapEditor(null, null, id, true);
 }
-function addTodoEditItem(item = { text: '', done: false }, after = null) {
+function focusTodoEditInput(row) {
+  const input = row?.querySelector('input[type=text]');
+  if (!input) return;
+  input.focus();
+  input.scrollIntoView({ block: 'nearest' });
+}
+function addTodoEditItem(item = { text: '', done: false }, position = {}) {
   const row = document.createElement('div');
   row.className = 'todo-edit-row';
+  const insert = document.createElement('button');
+  insert.type = 'button';
+  insert.className = 'todo-edit-insert';
+  insert.setAttribute('aria-label', '在上方插入一项');
+  insert.title = '在上方插入一项';
+  insert.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+  insert.onclick = () => focusTodoEditInput(addTodoEditItem(undefined, { before: row }));
   const check = document.createElement('input');
   check.type = 'checkbox';
   check.checked = item.done;
@@ -638,17 +654,19 @@ function addTodoEditItem(item = { text: '', done: false }, after = null) {
   input.setAttribute('aria-label', '待办内容');
   input.onkeydown = event => {
     if (event.isComposing || event.keyCode === 229) return;
-    if (event.key === 'Enter') { event.preventDefault(); addTodoEditItem(undefined, row).querySelector('input[type=text]').focus(); }
+    if (event.key === 'Enter') { event.preventDefault(); focusTodoEditInput(addTodoEditItem(undefined, { after: row })); }
     else if (event.key === 'Backspace' && !input.value && $('todo-edit-items').children.length > 1) {
       event.preventDefault();
       const previous = row.previousElementSibling || row.nextElementSibling;
       row.remove();
       syncTodoEditorLayout();
-      previous?.querySelector('input[type=text]')?.focus();
+      focusTodoEditInput(previous);
     }
   };
-  row.append(check, input);
-  if (after) after.after(row); else $('todo-edit-items').append(row);
+  row.append(insert, check, input);
+  if (position.before) position.before.before(row);
+  else if (position.after) position.after.after(row);
+  else $('todo-edit-items').append(row);
   syncTodoEditorLayout();
   return row;
 }
@@ -1144,7 +1162,7 @@ function editorRange() {
   if (range && body.contains(range.commonAncestorContainer)) return range;
   const end = document.createRange();
   const last = body.lastElementChild;
-  end.selectNodeContents(last?.matches('p, li, h1, h2, h3, blockquote') ? last : body);
+  end.selectNodeContents(last?.matches('p, div, li, h1, h2, h3, h4, h5, h6, blockquote') ? last : body);
   end.collapse(false);
   return end;
 }
@@ -1391,7 +1409,7 @@ function insertBlock(node) {
       return;
     }
     const block = topLevelElement(range.startContainer, range.startOffset, false);
-    if (block?.tagName === 'P' && !block.textContent.trim()) block.replaceWith(node);
+    if (block && /^(?:P|DIV)$/.test(block.tagName) && !block.textContent.trim()) block.replaceWith(node);
     else if (block) block.after(node);
     else body.append(node);
     const caret = document.createRange();
@@ -1479,12 +1497,67 @@ function leaveStructuredBlock(item, preserveContent = false) {
     saveEditorBody();
   } finally { endHistoryMutation(); }
 }
+function visibleContent(value) {
+  return (value.replace(/[\u00a0\u200b]/g, '').trim()) !== '';
+}
+function fragmentHasVisibleContent(fragment) {
+  return visibleContent(fragment.textContent || '') || !!fragment.querySelector?.('img, input, .rich-attachment, table, figure');
+}
+function splitHeadingOnEnter(heading, range) {
+  const headingHasContent = visibleContent(heading.textContent || '') || !!heading.querySelector('img, input, .rich-attachment, table, figure');
+  if (!headingHasContent) {
+    const paragraph = document.createElement('p');
+    while (heading.firstChild) paragraph.append(heading.firstChild);
+    if (!paragraph.firstChild) paragraph.append(document.createElement('br'));
+    heading.replaceWith(paragraph);
+    focusIn(paragraph, true);
+    return;
+  }
+  const before = document.createRange();
+  before.selectNodeContents(heading);
+  before.setEnd(range.startContainer, range.startOffset);
+  if (!fragmentHasVisibleContent(before.cloneContents())) {
+    const paragraph = document.createElement('p');
+    paragraph.append(document.createElement('br'));
+    heading.before(paragraph);
+    focusIn(paragraph, true);
+    return;
+  }
+  const tail = document.createRange();
+  tail.selectNodeContents(heading);
+  tail.setStart(range.startContainer, range.startOffset);
+  const remainder = tail.extractContents();
+  if (heading.lastChild?.nodeName === 'BR' && visibleContent(heading.textContent || '')) heading.lastChild.remove();
+  if (fragmentHasVisibleContent(remainder)) {
+    const next = document.createElement(heading.tagName.toLowerCase());
+    next.append(remainder);
+    if (next.lastChild?.nodeName === 'BR' && visibleContent(next.textContent || '')) next.lastChild.remove();
+    heading.after(next);
+    focusIn(next, true);
+    return;
+  }
+  const paragraph = document.createElement('p');
+  paragraph.append(document.createElement('br'));
+  heading.after(paragraph);
+  focusIn(paragraph, true);
+}
 function handleStructuredEdit(event, action) {
   if (composingBody || event.isComposing || event.target.closest('input')) return;
   const selection = window.getSelection();
   if (!selection?.rangeCount || !selection.isCollapsed) return;
   const range = selection.getRangeAt(0);
   const node = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer : range.startContainer.parentElement;
+  const heading = node?.closest('h1, h2, h3, h4, h5, h6');
+  if (heading?.parentElement === $('note-body')) {
+    if (action !== 'enter') return;
+    event.preventDefault();
+    beginHistoryMutation();
+    try {
+      splitHeadingOnEnter(heading, range);
+      saveEditorBody();
+    } finally { endHistoryMutation(); }
+    return;
+  }
   const item = node?.closest('li, blockquote > p');
   const container = item?.parentElement;
   if (!item || !$('note-body').contains(item) || !container?.matches('ul, ol, blockquote')) return;
@@ -1593,7 +1666,7 @@ function selectedFormatUnits(range) {
   for (let index = startIndex; index <= Math.min(children.length - 1, endIndex); index++) {
     const child = children[index];
     if (child.tagName === 'OL' || child.tagName === 'UL') units.push(...selectList(child));
-    else if (child.matches('p, h1, h2, h3, h4, h5, h6, blockquote')) units.push({ kind: 'block', el: child });
+    else if (child.matches('p, div, h1, h2, h3, h4, h5, h6, blockquote')) units.push({ kind: 'block', el: child });
   }
   return units;
 }

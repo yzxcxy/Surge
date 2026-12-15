@@ -90,39 +90,22 @@ node scripts/package-release.mjs
 
 不要覆盖已经存在的版本产物；脚本会拒绝并提示换版本。
 
-## 5. 通过 SSH 更新飞牛上的 Surge 服务
+## 5. 通知所有者更新飞牛上的 Surge 服务
 
-先确认本机能看到 NFS 产物：
-
-```sh
-ls -la /Volumes/nfs/resources/Surge/surge-upgrade-<version>.py
-ssh -o BatchMode=yes -p 9999 -i ~/.ssh/id_ed25519 FQCAdmin@nas.tensorai.top \
-  'ls -la /fs/1000/nfs/resources/Surge/surge-upgrade-<version>.py'
-```
-
-执行升级：
+升级脚本需要输入 sudo 密码，**发布 Bot 不执行 SSH 升级命令**。Bot 在打包并核对 `/Volumes/nfs/resources/Surge` 中的升级脚本后必须停止，并在最终报告中直接给出由所有者手动执行的命令：
 
 ```sh
-cd /Users/fqc/project/Surge
-node scripts/deploy-surge.mjs --version <version>
+ssh -p 9999 -i ~/.ssh/id_ed25519 FQCAdmin@nas.tensorai.top \
+  'sudo python3 /fs/1000/nfs/resources/Surge/surge-upgrade-<version>.py'
 ```
 
-脚本会先通过 SSH 检查升级脚本和非交互式 sudo，然后运行 `sudo -n python3 ./surge-upgrade-<version>.py`，最后检查 `http://127.0.0.1:8787/api/health`。
-
-**sudo 权限说明：** 当前 NAS 上的 `FQCAdmin` 没有免密 sudo，也没有加入 docker 组。如果 `deploy-surge.mjs` 报 SSH preflight 失败，不要尝试猜测或保存密码；直接报告阻塞，并请所有者在飞牛终端执行：
+也可以让所有者在飞牛终端执行：
 
 ```sh
 sudo python3 /fs/1000/nfs/resources/Surge/surge-upgrade-<version>.py
 ```
 
-或者由所有者一次性配置只允许升级脚本的免密 sudo 后重试：
-
-```sh
-echo 'FQCAdmin ALL=(root) NOPASSWD: /usr/bin/python3 /fs/1000/nfs/resources/Surge/surge-upgrade-*.py' | sudo tee /etc/sudoers.d/surge-release
-sudo chmod 440 /etc/sudoers.d/surge-release
-```
-
-升级脚本会自动备份 `/data` 到 `surge-backups/`，失败时不会自动重启旧容器。
+脚本会自动备份 `/data` 到 `surge-backups/`，升级完成后检查 `curl -fsS http://127.0.0.1:8787/api/health`。不要索取、保存或猜测 sudo 密码，也不要修改 NAS 的 sudo 或 docker 权限。
 
 ## 6. 发布结果
 
@@ -132,4 +115,5 @@ sudo chmod 440 /etc/sudoers.d/surge-release
 - Android versionCode / versionName；
 - Obsidian 三个文件是否同步及哈希；
 - Docker 镜像版本、NFS 中的 tar / 升级脚本 / SHA256SUMS 路径；
-- SSH 更新结果、健康检查响应和备份路径；若失败，说明在哪一步停止、未完成什么。
+- 明确提醒所有者在飞牛上手动执行升级命令（给出可直接复制的完整命令），等待所有者执行；
+- 若某一步失败，说明在哪一步停止、未完成什么。

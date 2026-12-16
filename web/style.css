@@ -168,6 +168,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 #note-body ul, #note-body ol { margin: 0 0 1.15em; padding-left: 1.4em; }
 #note-body :is(ul, ol):has(+ :is(ul, ol)) { margin-bottom: 0; }
 #note-body li { padding-left: .15em; }
+#note-body li > ul, #note-body li > ol { margin: .2em 0 .3em; }
 #note-body li:has(> input[type=checkbox]) { list-style: none; margin-left: -1.4em; }
 #note-body li input[type=checkbox] { width: 18px; height: 18px; margin: 0 9px 0 0; vertical-align: middle; accent-color: #ffb900; }
 #note-body blockquote { margin: 0 0 1.15em; padding: 3px 0 3px 16px; border-left: 3px solid #c6c6c6; color: #555; }

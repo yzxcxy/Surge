@@ -1,6 +1,6 @@
 const markerPattern = /^!?\[([^\]]*)\]\(surge-blob:([a-f0-9-]{36})\)$/;
 const inlinePattern = /(!?\[[^\]]*\]\(surge-blob:[a-f0-9-]{36}\)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|~~[^~\n]+~~|<u>[^<>\n]+<\/u>|`[^`\n]+`|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
-const blockStart = line => /^\s*(?:#{1,6}\s|[-*]\s|\d+\.\s|>\s|```|~~~|---\s*$)/.test(line) || /^\|/.test(line) || /^<(?:p|h[1-6]) align="(?:center|right)">/.test(line) || markerPattern.test(line.trim());
+const blockStart = line => /^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s|```|~~~|---\s*$)/.test(line) || /^\|/.test(line) || /^<(?:p|h[1-6]) align="(?:center|right)">/.test(line) || markerPattern.test(line.trim());
 
 function appendTextWithBreaks(parent, text) {
   text.split('\n').forEach((part, index) => {
@@ -116,6 +116,41 @@ function readTableRow(lines, start, columns) {
   return { cells: tableCells(source), next };
 }
 
+function matchListLine(line) {
+  const match = /^([ \t]*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
+  if (!match) return null;
+  const ordered = /^\d/.test(match[2]);
+  return {
+    indent: match[1].replace(/\t/g, '    ').length,
+    ordered,
+    number: ordered ? parseInt(match[2], 10) : undefined,
+    text: match[3]
+  };
+}
+
+function makeList(ordered, number = 1) {
+  const list = document.createElement(ordered ? 'ol' : 'ul');
+  if (ordered) list.start = number || 1;
+  return list;
+}
+
+function createListItem(value) {
+  const li = document.createElement('li');
+  const task = /^\[([ xX])\] (.*)$/.exec(value);
+  if (task) {
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = task[1].toLowerCase() === 'x';
+    checkbox.contentEditable = 'false';
+    li.append(checkbox, document.createTextNode(' '));
+    appendInline(li, task[2]);
+  } else {
+    appendInline(li, value);
+    if (!li.firstChild) li.append(document.createElement('br'));
+  }
+  return li;
+}
+
 export function renderMarkdown(source, root) {
   root.replaceChildren();
   const lines = source.replace(/\r\n/g, '\n').split('\n');
@@ -167,35 +202,52 @@ export function renderMarkdown(source, root) {
       i++;
       continue;
     }
-    if (/^\s*(?:[-*]|\d+\.)\s/.test(line)) {
-      const ordered = /^\s*\d+\./.test(line);
-      const list = document.createElement(ordered ? 'ol' : 'ul');
-      if (ordered) list.start = Number(/^\s*(\d+)\./.exec(line)[1]);
-      while (i < lines.length && (ordered ? /^\s*\d+\.\s/.test(lines[i]) : /^\s*[-*]\s/.test(lines[i]))) {
-        const value = lines[i++].replace(ordered ? /^\s*\d+\.\s/ : /^\s*[-*]\s/, '');
-        const li = document.createElement('li');
-        const task = /^\[([ xX])\] (.*)$/.exec(value);
-        if (task) {
-          const checkbox = document.createElement('input');
-          checkbox.type = 'checkbox';
-          checkbox.checked = task[1].toLowerCase() === 'x';
-          checkbox.contentEditable = 'false';
-          li.append(checkbox, document.createTextNode(' '));
-          appendInline(li, task[2]);
-        } else {
-          appendInline(li, value);
-          if (!li.firstChild) li.append(document.createElement('br'));
-        }
-        while (i < lines.length && /^ {2,}\S/.test(lines[i]) && !/^\s*(?:[-*]|\d+\.)\s/.test(lines[i])) {
-          li.append(document.createElement('br'));
-          appendInline(li, lines[i++].trimStart());
-        }
-        list.append(li);
+    const firstItem = matchListLine(line);
+    if (firstItem) {
+      const baseIndent = firstItem.indent;
+      const rootList = makeList(firstItem.ordered, firstItem.number);
+      const stack = [{ list: rootList, indent: baseIndent, parentItem: null, lastItem: null }];
+      while (i < lines.length) {
+        const current = lines[i];
         // Older saves could contain an indented empty line from a caret placeholder.
         // Keep the following item in the same list when that is the only separator.
-        if (/^ {2,}$/.test(lines[i] || '') && (ordered ? /^\s*\d+\.\s/.test(lines[i + 1] || '') : /^\s*[-*]\s/.test(lines[i + 1] || ''))) i++;
+        if (/^ {2,}$/.test(current) && matchListLine(lines[i + 1] || '')) { i++; continue; }
+        if (!current.trim()) break;
+        const marker = matchListLine(current);
+        if (!marker) {
+          const owner = stack[stack.length - 1].lastItem;
+          if (!owner || !/^ {2,}\S/.test(current) || /^\s*(?:---|\*\*\*|___)\s*$/.test(current)) break;
+          owner.append(document.createElement('br'));
+          appendInline(owner, current.trimStart());
+          i++;
+          continue;
+        }
+        if (marker.indent < baseIndent) break;
+        while (stack.length > 1 && marker.indent < stack[stack.length - 1].indent) stack.pop();
+        let frame = stack[stack.length - 1];
+        if (marker.indent > frame.indent) {
+          const parentItem = frame.lastItem;
+          if (!parentItem) break;
+          const nested = makeList(marker.ordered, marker.number);
+          parentItem.append(nested);
+          const inlineNodes = [...parentItem.childNodes].filter(child => child !== nested);
+          if (inlineNodes.length === 1 && inlineNodes[0].nodeName === 'BR') inlineNodes[0].remove();
+          frame = { list: nested, indent: marker.indent, parentItem, lastItem: null };
+          stack.push(frame);
+        } else if (marker.ordered !== (frame.list.tagName === 'OL')) {
+          // A different list type at the same level starts an adjacent list.
+          if (!frame.parentItem) break;
+          const fresh = makeList(marker.ordered, marker.number);
+          frame.parentItem.append(fresh);
+          frame.list = fresh;
+          frame.lastItem = null;
+        }
+        const item = createListItem(marker.text);
+        frame.list.append(item);
+        frame.lastItem = item;
+        i++;
       }
-      root.append(list);
+      root.append(rootList);
       continue;
     }
     if (/^>\s?/.test(line)) {
@@ -245,6 +297,30 @@ function inlineMarkdown(node) {
   return value;
 }
 
+function serializeList(node, indent = '') {
+  const ordered = node.tagName === 'OL';
+  const start = ordered ? (Number(node.getAttribute('start')) || 1) : 1;
+  const lines = [];
+  let index = 0;
+  for (const li of [...node.children].filter(child => child.tagName === 'LI')) {
+    const checkbox = li.querySelector(':scope > input[type="checkbox"]');
+    const nested = [...li.children].filter(child => child.tagName === 'UL' || child.tagName === 'OL');
+    const children = [...li.childNodes].filter(child => child !== checkbox && !nested.includes(child));
+    // A trailing BR is the browser's caret placeholder, not an extra line of text.
+    // Two trailing BRs, however, represent an intentional final line break.
+    if (children.at(-1)?.nodeName === 'BR' && children.at(-2)?.nodeName !== 'BR') children.pop();
+    const raw = children.map(inlineMarkdown).join('');
+    const text = checkbox ? raw.replace(/^[\u00a0 ]/, '') : raw;
+    const prefix = (ordered ? `${start + index}. ` : '- ') + (checkbox ? `[${checkbox.checked ? 'x' : ' '}] ` : '');
+    index++;
+    const textLines = text.split('\n');
+    lines.push(indent + prefix + textLines[0]);
+    for (let lineIndex = 1; lineIndex < textLines.length; lineIndex++) lines.push(indent + '    ' + textLines[lineIndex]);
+    for (const child of nested) lines.push(serializeList(child, indent + '    '));
+  }
+  return lines.join('\n');
+}
+
 function serializeBlock(node) {
   if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
   if (node.nodeType !== Node.ELEMENT_NODE) return '';
@@ -252,17 +328,7 @@ function serializeBlock(node) {
   if (node.dataset?.marker) return node.dataset.marker;
   if (tag === 'hr') return '---';
   if (tag === 'pre') return `${node.dataset.fence || '```'}${node.dataset.info || ''}\n${node.textContent || ''}\n${node.dataset.fence || '```'}`;
-  if (tag === 'ul' || tag === 'ol') return [...node.children].map((li, index) => {
-    const checkbox = li.querySelector(':scope > input[type="checkbox"]');
-    const children = [...li.childNodes].filter(child => child !== checkbox);
-    // A trailing BR is the browser's caret placeholder, not an extra line of text.
-    // Two trailing BRs, however, represent an intentional final line break.
-    if (children.at(-1)?.nodeName === 'BR' && children.at(-2)?.nodeName !== 'BR') children.pop();
-    const raw = children.map(inlineMarkdown).join('');
-    const text = checkbox ? raw.replace(/^[\u00a0 ]/, '') : raw;
-    const prefix = (tag === 'ol' ? `${(node.start || 1) + index}. ` : '- ') + (checkbox ? `[${checkbox.checked ? 'x' : ' '}] ` : '');
-    return prefix + text.split('\n').join('\n    ');
-  }).join('\n');
+  if (tag === 'ul' || tag === 'ol') return serializeList(node);
   if (tag === 'table') {
     const rows = [...node.rows].map(row => [...row.cells].map(cell => inlineMarkdown(cell).replace(/\|/g, '\\|').replace(/\n+/g, '<br>')));
     if (!rows.length) return '';

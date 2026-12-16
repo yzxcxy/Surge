@@ -1301,12 +1301,147 @@ function topLevelElement(node, offset = 0, fromEnd = false) {
   while (current && current.parentElement !== body) current = current.parentElement;
   return current && current.parentElement === body ? current : null;
 }
-function listItemAtRange(range) {
+function closestListItem(node) {
   const body = $('note-body');
-  let node = range.startContainer;
-  if (node.nodeType !== Node.ELEMENT_NODE) node = node.parentElement;
-  const item = node?.closest('li');
+  const element = node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
+  const item = element?.closest('li');
   return item && body.contains(item) ? item : null;
+}
+function listItemAtRange(range) {
+  return closestListItem(range.startContainer);
+}
+function listItemAtBoundary(container, offset, fromEnd) {
+  const body = $('note-body');
+  const element = container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement;
+  const item = element?.closest('li');
+  if (item && body.contains(item)) return item;
+  if (container.nodeType === Node.ELEMENT_NODE && (container === body || container.matches('ul, ol'))) {
+    const items = [...container.children].filter(child => child.tagName === 'LI');
+    if (!items.length) return null;
+    const index = fromEnd ? Math.max(0, Math.min(items.length - 1, offset - 1)) : Math.max(0, Math.min(items.length - 1, offset));
+    const target = items[index];
+    return fromEnd ? ([...target.querySelectorAll('li')].at(-1) || target) : target;
+  }
+  return null;
+}
+function selectedListItems(range) {
+  const body = $('note-body');
+  const startItem = listItemAtBoundary(range.startContainer, range.startOffset, false);
+  if (!startItem) return [];
+  if (range.collapsed) return [startItem];
+  const endItem = listItemAtBoundary(range.endContainer, range.endOffset, true) || startItem;
+  const all = [...body.querySelectorAll('li')];
+  const startIndex = all.indexOf(startItem);
+  const endIndex = all.indexOf(endItem);
+  if (startIndex < 0) return [];
+  const from = Math.min(startIndex, endIndex < 0 ? startIndex : endIndex);
+  const to = Math.max(startIndex, endIndex);
+  const selected = all.slice(from, to + 1);
+  const selectedSet = new Set(selected);
+  return selected.filter(item => {
+    for (let ancestor = item.parentElement?.closest('li'); ancestor; ancestor = ancestor.parentElement?.closest('li')) {
+      if (selectedSet.has(ancestor)) return false;
+    }
+    return true;
+  });
+}
+function isNestedListItem(item) {
+  const list = item?.parentElement;
+  return /^(?:UL|OL)$/.test(list?.tagName || '') && list.parentElement?.tagName === 'LI';
+}
+function nestedListFor(parentItem, ordered) {
+  const tag = ordered ? 'OL' : 'UL';
+  const lists = [...parentItem.children].filter(child => /^(?:UL|OL)$/.test(child.tagName));
+  const last = lists.at(-1);
+  if (last?.tagName === tag) return last;
+  const list = document.createElement(ordered ? 'ol' : 'ul');
+  parentItem.append(list);
+  return list;
+}
+function indentListItem(item) {
+  const list = item.parentElement;
+  if (!/^(?:UL|OL)$/.test(list?.tagName || '')) return false;
+  const previous = item.previousElementSibling;
+  if (!previous || previous.tagName !== 'LI') return false;
+  nestedListFor(previous, list.tagName === 'OL').append(item);
+  return true;
+}
+function outdentListItem(item) {
+  const list = item.parentElement;
+  if (!/^(?:UL|OL)$/.test(list?.tagName || '')) return false;
+  const hostItem = list.parentElement;
+  if (!hostItem || hostItem.tagName !== 'LI') return false;
+  const hostList = hostItem.parentElement;
+  if (!/^(?:UL|OL)$/.test(hostList?.tagName || '')) return false;
+  const listTag = list.tagName;
+  const following = [];
+  for (let next = item.nextElementSibling; next; next = next.nextElementSibling) {
+    if (next.tagName === 'LI') following.push(next);
+  }
+  item.remove();
+  hostItem.after(item);
+  if (following.length) {
+    const nested = nestedListFor(item, listTag === 'OL');
+    for (const sibling of following) nested.append(sibling);
+  }
+  if (!list.querySelector(':scope > li')) list.remove();
+  return true;
+}
+function selectionPointWithinItem(container, offset) {
+  const item = closestListItem(container);
+  if (!item) return null;
+  const path = [];
+  let node = container;
+  while (node && node !== item) {
+    if (!node.parentNode) return null;
+    path.unshift([...node.parentNode.childNodes].indexOf(node));
+    node = node.parentNode;
+  }
+  return node === item ? { item, path, offset } : null;
+}
+function captureSelectionState(range) {
+  return {
+    start: selectionPointWithinItem(range.startContainer, range.startOffset),
+    end: selectionPointWithinItem(range.endContainer, range.endOffset)
+  };
+}
+function restoreSelectionState(state) {
+  const body = $('note-body');
+  const resolve = point => {
+    if (!point || !body.contains(point.item)) return null;
+    let node = point.item;
+    for (const index of point.path) {
+      node = node.childNodes[index];
+      if (!node) return null;
+    }
+    const offset = Math.min(point.offset, node.nodeType === Node.TEXT_NODE ? node.length : node.childNodes.length);
+    return { node, offset };
+  };
+  const start = resolve(state?.start);
+  if (!start) return false;
+  const end = resolve(state?.end) || start;
+  try {
+    const restored = document.createRange();
+    restored.setStart(start.node, start.offset);
+    restored.setEnd(end.node, end.offset);
+    focusRange(restored);
+    bodyRange = restored.cloneRange();
+    return true;
+  } catch { return false; }
+}
+function shiftSelectedListItems(direction) {
+  const range = editorRange();
+  const items = selectedListItems(range);
+  if (!items.length) return false;
+  const selectionState = captureSelectionState(range);
+  let changed = false;
+  for (const item of items) {
+    if (!$('note-body').contains(item)) continue;
+    if (direction > 0 ? indentListItem(item) : outdentListItem(item)) changed = true;
+  }
+  if (!changed) return false;
+  restoreSelectionState(selectionState);
+  return true;
 }
 function rangeTextBefore(range, node) {
   const before = document.createRange();
@@ -1335,6 +1470,23 @@ function focusItemStart(item) {
   } else focusIn(item, true);
 }
 function splitListForInsert(list, item, range, node) {
+  let rootList = list;
+  while (rootList.parentElement?.tagName === 'LI') rootList = rootList.parentElement.parentElement;
+  if (rootList !== list) {
+    rootList.after(node);
+    if (node.matches('.rich-attachment')) {
+      const paragraph = document.createElement('p');
+      node.after(paragraph);
+      focusIn(paragraph, false);
+    } else {
+      const target = node.querySelector('td, li') || node;
+      const caret = document.createRange();
+      caret.selectNodeContents(target);
+      caret.collapse(target.tagName !== 'LI');
+      focusRange(caret);
+    }
+    return;
+  }
   const items = [...list.children].filter(child => child.tagName === 'LI');
   const index = items.indexOf(item);
   const startNumber = list.tagName === 'OL' ? (Number(list.getAttribute('start')) || 1) : 1;
@@ -1481,16 +1633,25 @@ function leaveStructuredBlock(item, preserveContent = false) {
     if (following.tagName === 'OL') following.start = containerStart + index + 1;
     while (item.nextSibling) following.append(item.nextSibling);
     const paragraph = document.createElement('p');
+    const nestedLists = [];
     if (preserveContent) {
       const checkbox = item.querySelector(':scope > input[type="checkbox"]');
       if (checkbox) {
         checkbox.remove();
         if (item.firstChild?.nodeType === Node.TEXT_NODE && /^[\u00a0 ]/.test(item.firstChild.textContent)) item.firstChild.textContent = item.firstChild.textContent.slice(1);
       }
+      for (const child of [...item.children]) {
+        if (/^(?:UL|OL)$/.test(child.tagName)) {
+          nestedLists.push(child);
+          child.remove();
+        }
+      }
       while (item.firstChild) paragraph.append(item.firstChild);
     }
     container.after(paragraph);
-    if (following.childNodes.length) paragraph.after(following);
+    let tail = paragraph;
+    for (const nested of nestedLists) { tail.after(nested); tail = nested; }
+    if (following.childNodes.length) tail.after(following);
     item.remove();
     if (!container.childNodes.length) container.remove();
     focusIn(paragraph, preserveContent);
@@ -1577,6 +1738,10 @@ function handleStructuredEdit(event, action) {
         item.remove();
         focusIn(previous);
         saveEditorBody();
+      } else if (isNestedListItem(item)) {
+        outdentListItem(item);
+        focusItemStart(item);
+        saveEditorBody();
       } else leaveStructuredBlock(item, !empty);
     } finally { endHistoryMutation(); }
     return;
@@ -1584,7 +1749,13 @@ function handleStructuredEdit(event, action) {
   if (empty) {
     event.preventDefault();
     beginHistoryMutation();
-    try { leaveStructuredBlock(item); } finally { endHistoryMutation(); }
+    try {
+      if (isNestedListItem(item)) {
+        outdentListItem(item);
+        focusItemStart(item);
+        saveEditorBody();
+      } else leaveStructuredBlock(item);
+    } finally { endHistoryMutation(); }
     return;
   }
   event.preventDefault();
@@ -1640,9 +1811,9 @@ function selectedFormatUnits(range) {
       const index = isEnd ? offset - 1 : offset;
       return Math.max(0, Math.min(items.length - 1, index));
     }
-    let node = container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement;
+    const node = container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement;
     const item = node?.closest('li');
-    if (item && item.parentElement === list) return items.indexOf(item);
+    if (item) return item.parentElement === list ? items.indexOf(item) : -1;
     return isEnd ? items.length - 1 : 0;
   };
   const selectList = list => {
@@ -1650,10 +1821,20 @@ function selectedFormatUnits(range) {
     if (!items.length) return [];
     let from = 0, to = items.length - 1;
     if (range.collapsed) {
-      from = to = Math.max(0, locateItem(list, range.startContainer, range.startOffset, false));
+      const located = locateItem(list, range.startContainer, range.startOffset, false);
+      if (located < 0) return [];
+      from = to = located;
     } else {
-      if (list === startBlock) from = Math.max(0, locateItem(list, range.startContainer, range.startOffset, false));
-      if (list === endBlock) to = Math.min(items.length - 1, locateItem(list, range.endContainer, range.endOffset, true));
+      if (list === startBlock) {
+        const located = locateItem(list, range.startContainer, range.startOffset, false);
+        if (located < 0) return [];
+        from = Math.max(0, located);
+      }
+      if (list === endBlock) {
+        const located = locateItem(list, range.endContainer, range.endOffset, true);
+        if (located < 0) return [];
+        to = Math.min(items.length - 1, located);
+      }
     }
     if (to < from) [from, to] = [to, from];
     const startNumber = list.tagName === 'OL' ? (Number(list.getAttribute('start')) || 1) : 1;
@@ -1670,7 +1851,69 @@ function selectedFormatUnits(range) {
   }
   return units;
 }
+function nestedListSelection(range) {
+  const startItem = listItemAtBoundary(range.startContainer, range.startOffset, false);
+  if (!startItem) return null;
+  const list = startItem.parentElement;
+  if (!/^(?:UL|OL)$/.test(list?.tagName || '') || list.parentElement?.tagName !== 'LI') return null;
+  if (range.collapsed) return { list, items: [startItem] };
+  const endItem = listItemAtBoundary(range.endContainer, range.endOffset, true);
+  if (!endItem || endItem.parentElement !== list) return null;
+  const all = [...list.children].filter(child => child.tagName === 'LI');
+  const startIndex = all.indexOf(startItem);
+  const endIndex = all.indexOf(endItem);
+  if (startIndex < 0 || endIndex < 0) return null;
+  return { list, items: all.slice(Math.min(startIndex, endIndex), Math.max(startIndex, endIndex) + 1) };
+}
+function convertNestedListType(kind) {
+  if (kind !== 'unordered' && kind !== 'ordered') return false;
+  const range = editorRange();
+  const selection = nestedListSelection(range);
+  if (!selection) return false;
+  const { list, items } = selection;
+  const targetTag = kind === 'unordered' ? 'UL' : 'OL';
+  if (list.tagName === targetTag) return false;
+  const selectionState = captureSelectionState(range);
+  const selected = new Set(items);
+  const all = [...list.children].filter(child => child.tagName === 'LI');
+  const startNumber = list.tagName === 'OL' ? (Number(list.getAttribute('start')) || 1) : 1;
+  const replacement = [];
+  let sameRun = [], sameStart = 0, convertedRun = [];
+  const flushSame = () => {
+    if (!sameRun.length) return;
+    const clone = list.cloneNode(false);
+    if (clone.tagName === 'OL') clone.start = startNumber + sameStart;
+    for (const item of sameRun) clone.append(item);
+    replacement.push(clone);
+    sameRun = [];
+  };
+  const flushConverted = () => {
+    if (!convertedRun.length) return;
+    const converted = document.createElement(targetTag.toLowerCase());
+    if (converted.tagName === 'OL') converted.start = 1;
+    for (const item of convertedRun) converted.append(item);
+    replacement.push(converted);
+    convertedRun = [];
+  };
+  all.forEach((item, index) => {
+    if (selected.has(item)) {
+      flushSame();
+      convertedRun.push(item);
+    } else {
+      flushConverted();
+      if (!sameRun.length) sameStart = index;
+      sameRun.push(item);
+    }
+  });
+  flushSame();
+  flushConverted();
+  for (const node of replacement) list.before(node);
+  list.remove();
+  restoreSelectionState(selectionState);
+  return true;
+}
 function convertSelection(kind) {
+  if (convertNestedListType(kind)) return { focusTarget: null };
   const body = $('note-body');
   const units = selectedFormatUnits(editorRange());
   if (!units.length) return { focusTarget: null };
@@ -1719,6 +1962,9 @@ function convertSelection(kind) {
     } else if (selectedBlocks.has(child)) entries.push({ unit: unitMap.get(child) });
     else entries.push({ node: child });
   }
+  const nestedListsFrom = source => source.tagName === 'LI'
+    ? [...source.children].filter(child => child.tagName === 'UL' || child.tagName === 'OL')
+    : [];
   const inlineContentFrom = source => {
     const fragment = document.createDocumentFragment();
     if (source.tagName === 'LI') {
@@ -1726,6 +1972,7 @@ function convertSelection(kind) {
       let stripSpace = !!checkbox;
       for (const child of [...source.childNodes]) {
         if (child === checkbox) continue;
+        if (child.nodeType === Node.ELEMENT_NODE && (child.tagName === 'UL' || child.tagName === 'OL')) continue;
         if (stripSpace) {
           stripSpace = false;
           if (child.nodeType === Node.TEXT_NODE && /^[\u00a0 ]/.test(child.textContent)) {
@@ -1765,7 +2012,7 @@ function convertSelection(kind) {
         flushList();
         const paragraph = paragraphFrom(source);
         if (!firstConverted) firstConverted = paragraph;
-        output.push(paragraph);
+        output.push(paragraph, ...nestedListsFrom(source));
       } else {
         const item = unit.kind === 'li' ? source : document.createElement('li');
         if (unit.kind !== 'li') item.append(inlineContentFrom(source));
@@ -1795,7 +2042,7 @@ function convertSelection(kind) {
         if (!paragraph.firstChild) paragraph.append(document.createElement('br'));
         quote.append(paragraph);
         if (!firstConverted) firstConverted = paragraph;
-        output.push(quote);
+        output.push(quote, ...nestedListsFrom(source));
       }
     } else {
       flushList();
@@ -1808,7 +2055,7 @@ function convertSelection(kind) {
         heading.append(inlineContentFrom(source));
         if (!heading.firstChild) heading.append(document.createElement('br'));
         if (!firstConverted) firstConverted = heading;
-        output.push(heading);
+        output.push(heading, ...nestedListsFrom(source));
       }
     }
   }
@@ -1818,6 +2065,15 @@ function convertSelection(kind) {
 }
 function applyFormat(kind) {
   if (!current) return;
+  if (kind === 'indent' || kind === 'outdent') {
+    const range = editorRange();
+    if (!listItemAtRange(range)) return;
+    beginHistoryMutation();
+    try {
+      if (shiftSelectedListItems(kind === 'indent' ? 1 : -1)) saveEditorBody();
+    } finally { endHistoryMutation(); }
+    return;
+  }
   if (['bold', 'italic', 'underline', 'strike'].includes(kind)) {
     focusRange();
     beginHistoryMutation();
@@ -2786,6 +3042,15 @@ $('note-body').addEventListener('keydown', event => {
     setTimeout(() => { historyKeyHandled = false; }, 0);
     runHistoryShortcut(true);
     return;
+  }
+  if (event.key === 'Tab' && !modifier && !event.altKey && !event.isComposing) {
+    const selection = window.getSelection();
+    const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+    if (range && listItemAtRange(range)) {
+      event.preventDefault();
+      applyFormat(event.shiftKey ? 'outdent' : 'indent');
+      return;
+    }
   }
   if (event.key === 'Backspace' && removeHeadingAtStart(event)) return;
   if (event.key === 'Enter' && !event.shiftKey) handleStructuredEdit(event, 'enter');

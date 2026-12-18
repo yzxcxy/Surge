@@ -15,6 +15,150 @@ export function normalizeOutputFolder(value) {
 }
 
 export const isInside = (path, folder) => path.startsWith(`${folder}/`);
+
+const normalizeRoot = value => String(value || '').trim().replace(/^\/+|\/+$/g, '');
+const normalizeText = value => String(value ?? '').replace(/\r\n?/g, '\n');
+const stripFrontmatter = text => text.replace(/^---\n[\s\S]*?\n---(?:\n|$)/, '');
+const idInPathPattern = new RegExp(`--(${idPattern})\\.md$`);
+export const surgeId = (text, path) => {
+  const frontmatter = normalizeText(text).match(/^---\n([\s\S]*?)\n---(?:\n|$)/)?.[1];
+  const property = frontmatter ? new RegExp(`^surge-id:\\s*["']?(${idPattern})["']?\\s*$`, 'm').exec(frontmatter)?.[1] : null;
+  return property || idInPathPattern.exec(path)?.[1] || null;
+};
+
+// Resolve a markdown link target relative to the note file inside the vault.
+export function resolveVaultPath(fromPath, target) {
+  const value = String(target || '').trim();
+  if (!value || /^[a-z][a-z0-9+.-]*:/i.test(value) || value.startsWith('#')) return null;
+  let decoded = value;
+  try { decoded = decodeURIComponent(value); } catch {}
+  const segments = value.startsWith('/') ? [] : String(fromPath || '').split('/').slice(0, -1);
+  for (const part of decoded.replace(/\\/g, '/').split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') { if (!segments.length) return null; segments.pop(); }
+    else segments.push(part);
+  }
+  return segments.join('/');
+}
+
+const blobIdFromLocalLink = (resolved, roots) => {
+  if (!resolved) return null;
+  for (const root of roots) {
+    const prefix = `${normalizeRoot(root)}/_attachments/`;
+    if (!resolved.startsWith(prefix)) continue;
+    const match = new RegExp(`^(${idPattern})\\.[a-z0-9]+$`, 'i').exec(resolved.slice(prefix.length));
+    if (match) return match[1];
+  }
+  return null;
+};
+
+export function localLinksToBlobs(body, filePath, roots = []) {
+  return String(body || '').replace(/(!?)\[((?:\\.|[^\]\n])*)\]\(\s*<?([^)\n>]+?)>?\s*\)/g, (original, image, label, target) => {
+    const id = blobIdFromLocalLink(resolveVaultPath(filePath, target), roots);
+    if (!id) return original;
+    const text = label.replace(/\\([\\\[\]])/g, '$1');
+    return `${image}[${text}](surge-blob:${id})`;
+  });
+}
+
+// Parse an Obsidian markdown file back into Surge note fields. The heading is
+// the rendered title, while the filename and parent folders carry renames and
+// category moves. Local `_attachments/<id>.<ext>` links become `surge-blob:`
+// markers again so bodies round-trip without device-specific paths.
+export function parseLocalNote(content, path, root, baseline = null, managedRoots = [root]) {
+  const roots = [...new Set([root, ...(managedRoots || [])].map(normalizeRoot).filter(Boolean))];
+  const folderRoot = roots.slice().sort((a, b) => b.length - a.length).find(value => path.startsWith(`${value}/`)) || normalizeRoot(root);
+  const relative = path.startsWith(`${folderRoot}/`) ? path.slice(folderRoot.length + 1) : path;
+  const slash = relative.lastIndexOf('/');
+  const folder = slash >= 0 ? relative.slice(0, slash) : '';
+  const filename = relative.slice(slash + 1);
+  const stem = filename.replace(/\.md$/i, '');
+  let rest = stripFrontmatter(normalizeText(content));
+  let heading = null;
+  if (rest.startsWith('# ')) {
+    const newline = rest.indexOf('\n');
+    if (newline < 0) { heading = rest.slice(2); rest = ''; }
+    else {
+      heading = rest.slice(2, newline).replace(/\r$/, '');
+      rest = rest.slice(newline + 1);
+      if (rest.startsWith('\n')) rest = rest.slice(1);
+    }
+  }
+  if (rest.endsWith('\n')) rest = rest.slice(0, -1);
+  const body = localLinksToBlobs(rest, path, roots);
+  if (!baseline) return { title: heading !== null ? heading : stem, body, folder };
+  const renderedTitle = baseline.title || '未命名笔记';
+  const legacy = path.endsWith(`--${baseline.id}.md`);
+  const basePath = notePath(baseline, folderRoot);
+  const baseStem = basePath.slice(basePath.lastIndexOf('/') + 1).replace(/\.md$/i, '');
+  const numbered = stem.startsWith(`${baseStem} (`) && /^\d+\)$/.test(stem.slice(baseStem.length + 2));
+  const filenameChanged = !legacy && stem !== baseStem && !numbered;
+  const headingChanged = heading !== null && heading !== renderedTitle;
+  const title = headingChanged ? heading : filenameChanged ? stem : baseline.title;
+  return { title, body, folder };
+}
+
+// Compare vault files with the last materialized history. Local edits, moves,
+// renames and deletions become encrypted operations; files without an ID in
+// the active output folder are adopted as new notes.
+export function planLocalChanges(baselineNotes, knownNotes, files, root, managedRoots = [root], createId = () => crypto.randomUUID()) {
+  const baseline = baselineNotes instanceof Map ? [...baselineNotes.values()] : [...baselineNotes];
+  const active = new Map(activeNotes(baseline).map(note => [note.id, note]));
+  const currentRoot = normalizeRoot(root);
+  const roots = [...new Set([currentRoot, ...(managedRoots || [])].map(normalizeRoot).filter(Boolean))];
+  const grouped = new Map();
+  const outputFiles = [];
+  const adoptions = new Map();
+  const changes = [];
+  for (const file of files) {
+    const id = file.id || surgeId(file.content, file.path);
+    if (id) {
+      const entry = { ...file, id };
+      outputFiles.push(entry);
+      if (!grouped.has(id)) grouped.set(id, []);
+      grouped.get(id).push(entry);
+      continue;
+    }
+    const inCurrentRoot = isInside(file.path, currentRoot);
+    const hidden = file.path.slice(currentRoot.length + 1).split('/').some(part => part.startsWith('.'));
+    if (!inCurrentRoot || hidden || isManagedAttachment(file.path)) {
+      outputFiles.push({ ...file, id: null });
+      continue;
+    }
+    const parsed = parseLocalNote(file.content, file.path, currentRoot, null, roots);
+    if (!parsed.title.trim() && !parsed.body.trim()) {
+      outputFiles.push({ ...file, id: null });
+      continue;
+    }
+    const newId = createId();
+    const entry = { ...file, id: newId };
+    adoptions.set(file.path, newId);
+    outputFiles.push(entry);
+    grouped.set(newId, [entry]);
+    const fields = { title: parsed.title, body: parsed.body };
+    if (parsed.folder) fields.folder = parsed.folder;
+    changes.push({ id: newId, path: file.path, fields });
+  }
+  for (const [id, note] of active) {
+    const group = grouped.get(id);
+    if (!group || !group.length) {
+      changes.push({ id, fields: { deleted: true } });
+      continue;
+    }
+    const expected = notePath(note, currentRoot);
+    const expectedStem = expected.slice(0, -3);
+    const chosen = group.find(file => file.path === expected)
+      || group.find(file => file.path.startsWith(`${expectedStem} (`) && /^\d+\)\.md$/.test(file.path.slice(expectedStem.length + 2)))
+      || group[0];
+    const parsed = parseLocalNote(chosen.content, chosen.path, currentRoot, note, roots);
+    const fields = {};
+    if (parsed.title !== note.title) fields.title = parsed.title;
+    if (parsed.body !== String(note.body ?? '')) fields.body = parsed.body;
+    if (parsed.folder !== String(note.folder ?? '')) fields.folder = parsed.folder;
+    if (Object.keys(fields).length) changes.push({ id, path: chosen.path, fields });
+  }
+  return { files: outputFiles, changes, adoptions };
+}
 export const activeNotes = notes => [...notes].filter(note => !note.deleted && !note.purged && (note.kind || 'note') === 'note' && note.body !== 'surge-internal-category-record-v1');
 export const attachmentIds = notes => new Set(activeNotes(notes).flatMap(note => [...String(note.body || '').matchAll(/surge-blob:([a-f0-9-]{36})/g)].map(match => match[1])));
 export const attachmentPath = (folder, id, extension) => `${normalizeOutputFolder(folder)}/_attachments/${id}.${extension}`;

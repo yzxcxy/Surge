@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { buildSync } from 'esbuild';
-import { deriveKey, makeOp } from '../web/core.mjs';
+import { deriveKey, makeOp, materialize, encryptValue, decryptValue } from '../web/core.mjs';
 
 const bundle = buildSync({
   entryPoints:[fileURLToPath(new URL('main.ts',import.meta.url))], bundle:true, platform:'node',
@@ -180,4 +180,238 @@ test('reset requires a manual new passphrase and reloads matching history from z
   assert.equal(f.requests.at(-1),'https://example.test/api/ops?after=0&salt='+nextSalt);
   assert.equal(f.data.ops[0].ciphertext,newOp.ciphertext);
   assert.equal(f.data.salt,nextSalt);
+});
+
+function bidirectionalFixture() {
+  const vaultFiles = new Map();
+  const folders = new Set();
+  const secrets = new Map();
+  const f = {
+    data:{ server:'https://example.test', token:'test', actor:crypto.randomUUID() },
+    notices:[], posts:[], requests:[], created:[], modals:0, ops:[], blobs:new Map(),
+    storage:{ getSecret:id=>secrets.get(id)||null, setSecret:(id,value)=>secrets.set(id,value) },
+    write(path,content,extension='md'){
+      const file=Object.create(f.TFile.prototype);
+      file.path=path; file.extension=extension;
+      vaultFiles.set(path,{ file, content, binary:typeof content==='string'?null:content });
+    },
+    remove(path){ vaultFiles.delete(path); },
+    rename(from,to){
+      const entry=vaultFiles.get(from); vaultFiles.delete(from);
+      entry.file.path=to; vaultFiles.set(to,entry);
+    },
+    content(path){ return vaultFiles.get(path)?.content; },
+    binary(path){ return vaultFiles.get(path)?.binary; },
+    async fetch(url,options={}) {
+      f.requests.push(url);
+      if(f.offline) throw new Error('offline');
+      const parsed=new URL(url);
+      const method=options.method||'GET';
+      const reply=value=>({ ok:true, status:200, json:async()=>value });
+      if(parsed.pathname==='/api/info') return reply({ protocol:1, salt });
+      if(parsed.pathname==='/api/ops' && method==='POST') {
+        const body=JSON.parse(options.body);
+        f.posts.push(body.ops);
+        const known=new Set(f.ops.map(op=>op.id));
+        for(const op of body.ops) if(!known.has(op.id)) { known.add(op.id); f.ops.push(op); }
+        return reply({ accepted: body.ops.length });
+      }
+      if(parsed.pathname==='/api/ops' && method==='GET') {
+        const after=Number(parsed.searchParams.get('after')||0);
+        const page=f.ops.slice(after,after+200);
+        return reply({ ops:page, cursor:after+page.length, hasMore:false });
+      }
+      const blob=parsed.pathname.match(/^\/api\/blobs\/([a-f0-9-]{36})$/);
+      if(blob && method==='POST') { f.blobs.set(blob[1],JSON.parse(options.body).ciphertext); return reply({ ok:true }); }
+      if(blob) return reply({ ciphertext:f.blobs.get(blob[1]) });
+      throw new Error('unexpected '+url);
+    }
+  };
+  const element={ addClass(){}, setAttribute(){}, setText(text){ f.status=text; } };
+  const api={
+    Platform:{isDesktop:true},
+    TFile:class {},
+    PluginSettingTab:class {},
+    Notice:class { constructor(text){ f.notices.push(text); } },
+    Modal:class { open(){ f.modals++; } },
+    Plugin:class {
+      loadData(){ return structuredClone(f.data); }
+      saveData(data){ f.data=structuredClone(data); }
+      addSettingTab(){}
+      addCommand(){}
+      addRibbonIcon(icon,label,onClick){ f.click=onClick; return element; }
+      addStatusBarItem(){ return element; }
+      registerDomEvent(){}
+      registerInterval(){}
+    }
+  };
+  f.TFile=api.TFile;
+  const module={};
+  runInNewContext(bundle,{
+    module,require:()=>api,crypto,TextEncoder,TextDecoder,atob,btoa,
+    fetch:(...args)=>f.fetch(...args),
+    window:{ setInterval(fn,ms){ assert.equal(ms,30000); f.tick=fn; } }
+  });
+  f.load=async()=>{
+    const fileOf=path=>vaultFiles.get(path)?.file;
+    const folderOf=path=>folders.has(path)?{}:null;
+    f.plugin?.onunload();
+    f.plugin=new module.exports.default();
+    f.plugin.app={
+      secretStorage:f.storage,
+      workspace:{ onLayoutReady(fn){ f.ready=fn; } },
+      fileManager:{ renameFile:async(file,to)=>{ const entry=vaultFiles.get(file.path); vaultFiles.delete(file.path); file.path=to; entry.file=file; vaultFiles.set(to,entry); } },
+      vault:{
+        getFiles:()=>[...vaultFiles.values()].map(entry=>entry.file),
+        getAbstractFileByPath:path=>fileOf(path)||folderOf(path),
+        create:async(path,content)=>{ assert.ok(!vaultFiles.has(path)); f.created.push(path); const file=Object.create(api.TFile.prototype); file.path=path; file.extension=path.split('.').pop(); vaultFiles.set(path,{ file, content, binary:null }); return file; },
+        modify:async(file,content)=>{ vaultFiles.get(file.path).content=content; vaultFiles.get(file.path).binary=null; },
+        delete:async(file)=>{ vaultFiles.delete(file.path); },
+        createFolder:async(path)=>{ folders.add(path); },
+        read:async(file)=>vaultFiles.get(file.path).content,
+        readBinary:async(file)=>vaultFiles.get(file.path).binary,
+        createBinary:async(path,bytes)=>{ const file=Object.create(api.TFile.prototype); file.path=path; file.extension=path.split('.').pop(); vaultFiles.set(path,{ file, content:null, binary:new Uint8Array(bytes) }); return file; },
+        modifyBinary:async(file,bytes)=>{ vaultFiles.get(file.path).binary=new Uint8Array(bytes); vaultFiles.get(file.path).content=null; }
+      }
+    };
+    await f.plugin.onload();
+    f.ready();
+    for(let i=0;i<500&&f.plugin.busy;i++) await delay(10);
+    assert.equal(f.plugin.busy,false);
+  };
+  return f;
+}
+
+const noteFields = async (key, noteId, fields) => {
+  const ops=[];
+  let clock=1;
+  for(const [field,value] of Object.entries(fields)) ops.push(await makeOp(key,ops.actor||((ops.actor=crypto.randomUUID())),clock++,noteId,field,value));
+  return ops;
+};
+
+test('bidirectional sync uploads edits, renames, moves, deletes and new notes, then stays quiet', async () => {
+  const f=bidirectionalFixture();
+  const key=await deriveKey(phrase,salt);
+  const noteId=crypto.randomUUID();
+  const actor=crypto.randomUUID();
+  f.ops.push(
+    await makeOp(key,actor,1,noteId,'title','原标题'),
+    await makeOp(key,actor,2,noteId,'body','原正文'),
+    await makeOp(key,actor,3,noteId,'folder','工作')
+  );
+  await f.load();
+  await f.plugin.unlock(phrase,true);
+  const originalPath='Surge/工作/原标题.md';
+  assert.match(f.content(originalPath),/^---\nsurge-id: /);
+  assert.match(f.content(originalPath),/# 原标题\n\n原正文/);
+
+  // Local body edit uploads one encrypted body operation and converges the file.
+  f.write(originalPath,f.content(originalPath).replace('原正文','本地修改'));
+  await f.tick();
+  let material=await materialize(f.ops,key);
+  assert.equal(material.notes.get(noteId).body,'本地修改');
+  assert.equal(f.posts.length,1);
+  assert.deepEqual(f.posts[0].map(op=>op.field).sort(),['body','updatedAt']);
+  const synced=f.content(originalPath);
+  assert.match(synced,/# 原标题\n\n本地修改/);
+  const postsAfterEdit=f.posts.length;
+  await f.tick();
+  assert.equal(f.posts.length,postsAfterEdit);
+
+  // Renaming the file and moving it to another folder updates title and folder.
+  f.rename(originalPath,'Surge/个人/新标题.md');
+  await f.tick();
+  material=await materialize(f.ops,key);
+  assert.equal(material.notes.get(noteId).title,'新标题');
+  assert.equal(material.notes.get(noteId).folder,'个人');
+  assert.match(f.content('Surge/个人/新标题.md'),/# 新标题\n\n本地修改/);
+
+  // Editing the rendered H1 also changes the title and renames the managed file.
+  f.write('Surge/个人/新标题.md',f.content('Surge/个人/新标题.md').replace('# 新标题','# 另一个标题'));
+  await f.tick();
+  material=await materialize(f.ops,key);
+  assert.equal(material.notes.get(noteId).title,'另一个标题');
+  assert.ok(!f.content('Surge/个人/新标题.md'));
+  assert.match(f.content('Surge/个人/另一个标题.md'),/# 另一个标题\n\n本地修改/);
+
+  // Deleting the local file sends a deletion flag instead of recreating it.
+  f.remove('Surge/个人/另一个标题.md');
+  await f.tick();
+  material=await materialize(f.ops,key);
+  assert.equal(material.notes.get(noteId).deleted,true);
+  assert.equal(f.content('Surge/个人/另一个标题.md'),undefined);
+
+  // A new markdown file in the sync folder becomes a Surge note with an ID.
+  f.write('Surge/本地新建.md','# 本地新建\n\n你好\n');
+  await f.tick();
+  const created=[... (await materialize(f.ops,key)).notes.values()].find(note=>note.title==='本地新建');
+  assert.ok(created);
+  assert.equal(created.body,'你好');
+  assert.equal(created.kind,'note');
+  assert.match(f.content('Surge/本地新建.md'),/^---\nsurge-id: [a-f0-9-]{36}\n---\n# 本地新建\n\n你好\n$/);
+  const postsAfterCreate=f.posts.length;
+  await f.tick();
+  assert.equal(f.posts.length,postsAfterCreate);
+});
+
+test('bidirectional sync keeps attachment markers when editing and lets newer local edits win', async () => {
+  const f=bidirectionalFixture();
+  const key=await deriveKey(phrase,salt);
+  const noteId=crypto.randomUUID();
+  const actor=crypto.randomUUID();
+  const blobId=crypto.randomUUID();
+  f.blobs.set(blobId,await encryptValue(key,{ kind:'image', name:'图.png', mime:'image/png', data:'AQID' }));
+  f.ops.push(
+    await makeOp(key,actor,1,noteId,'title','带图'),
+    await makeOp(key,actor,2,noteId,'body',`图片\n![图](surge-blob:${blobId})`)
+  );
+  await f.load();
+  await f.plugin.unlock(phrase,true);
+  const path='Surge/带图.md';
+  assert.match(f.content(path),/!\[图\]\(<_attachments\//);
+  assert.ok(f.binary('Surge/_attachments/'+blobId+'.png'));
+  const before=f.posts.length;
+  await f.tick();
+  assert.equal(f.posts.length,before);
+
+  // A concurrent remote edit arrives before the local edit is uploaded; the
+  // local edit gets a newer logical clock and wins for the changed field.
+  f.ops.push(await makeOp(key,actor,3,noteId,'body','远端修改'));
+  f.write(path,f.content(path).replace('图片','本地图片修改'));
+  await f.tick();
+  const material=await materialize(f.ops,key);
+  assert.equal(material.notes.get(noteId).body,`本地图片修改\n![图](surge-blob:${blobId})`);
+  const uploaded=f.posts.at(-1).find(op=>op.field==='body');
+  assert.equal(await decryptValue(key,uploaded.ciphertext),`本地图片修改\n![图](surge-blob:${blobId})`);
+});
+
+test('local new notes upload referenced non-managed attachments as encrypted blobs', async () => {
+  const f=bidirectionalFixture();
+  const photo=new Uint8Array([1,2,3]);
+  f.write('附件/图.png',photo,'png');
+  f.write('附件/说明.pdf',new Uint8Array([4,5]),'pdf');
+  f.write('Surge/含附件.md','# 含附件\n\n![[图.png]]\n[说明](../附件/说明.pdf)\n');
+  await f.load();
+  await f.plugin.unlock(phrase,true);
+  const key=await deriveKey(phrase,salt);
+  const material=await materialize(f.ops,key);
+  const note=[...material.notes.values()].find(item=>item.title==='含附件');
+  assert.ok(note);
+  const ids=[...note.body.matchAll(/surge-blob:([a-f0-9-]{36})/g)].map(match=>match[1]);
+  assert.equal(ids.length,2);
+  assert.equal(f.blobs.size,2);
+  const payloads=await Promise.all(ids.map(async id=>decryptValue(key,f.blobs.get(id))));
+  assert.deepEqual(payloads.map(payload=>payload.kind).sort(),['file','image']);
+  assert.deepEqual(payloads.map(payload=>payload.data).sort(),['AQID','BAU']);
+  const imageId=ids[payloads.findIndex(payload=>payload.kind==='image')];
+  const pdfId=ids[payloads.findIndex(payload=>payload.kind==='file')];
+  const synced=f.content('Surge/含附件.md');
+  assert.match(synced,new RegExp(`!\\[图\\.png\\]\\(<_attachments/${imageId}\\.png>\\)`));
+  assert.match(synced,new RegExp(`\\[说明\\]\\(<_attachments/${pdfId}\\.pdf>\\)`));
+  assert.deepEqual([...f.binary('Surge/_attachments/'+imageId+'.png')],[1,2,3]);
+  assert.deepEqual([...f.binary('Surge/_attachments/'+pdfId+'.pdf')],[4,5]);
+  const posts=f.posts.length;
+  await f.tick();
+  assert.equal(f.posts.length,posts);
+  assert.equal(f.blobs.size,2);
 });

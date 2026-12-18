@@ -1,16 +1,12 @@
 import { App, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile } from 'obsidian';
-import { deriveKey, materialize, fetchInfo, exchange, downloadBlob, decryptValue, urlToBytes } from '../web/core.mjs';
-import { planSync, planAttachments, attachmentIds, attachmentPath, extensionFor, isInside, isManagedAttachment, normalizeOutputFolder } from './sync-plan.mjs';
+import { deriveKey, materialize, fetchInfo, exchange, downloadBlob, decryptValue, urlToBytes, makeOp, bytesToUrl, encryptValue, uploadBlob } from '../web/core.mjs';
+import { planSync, planAttachments, planLocalChanges, attachmentIds, attachmentPath, extensionFor, isInside, isManagedAttachment, normalizeOutputFolder, surgeId, resolveVaultPath } from './sync-plan.mjs';
 
 type Op = { id:string; noteId:string; field:string; clock:number; actor:string; ciphertext:string; localPending?:boolean };
 type Note = { id:string; title:string; body:string; folder:string; kind?:string; deleted:boolean; purged?:boolean };
 type State = { server:string; token:string; salt:string; actor:string; clock:number; cursor:number; ops:Op[]; folder:string; managedFolders:string[] };
 type Asset = { path:string; bytes:Uint8Array };
 const initial = ():State => ({ server:'', token:'', salt:'', actor:crypto.randomUUID(), clock:0, cursor:0, ops:[], folder:'Surge', managedFolders:['Surge'] });
-const surgeId = (text:string, path:string):string|null => {
-  const frontmatter = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
-  return frontmatter?.match(/^surge-id:\s*([a-f0-9-]{36})\s*$/m)?.[1] || path.match(/--([a-f0-9-]{36})\.md$/)?.[1] || null;
-};
 
 class PassphraseModal extends Modal {
   constructor(app:App, private onSubmit:(value:string)=>void) { super(app); }
@@ -37,7 +33,7 @@ export default class SurgePlugin extends Plugin {
     if(retained.length !== this.state.ops.length) { this.state.ops = retained; await this.save(); }
     this.addSettingTab(new SurgeSettings(this.app, this));
     this.addCommand({ id:'unlock-sync', name:'解锁并同步', callback:()=>this.promptUnlock() });
-    this.ribbon=this.addRibbonIcon('refresh-cw', '从 Surge 同步', ()=>this.manualSync());
+    this.ribbon=this.addRibbonIcon('refresh-cw', '双向同步 Surge', ()=>this.manualSync());
     if(Platform.isDesktop) {
       this.status=this.addStatusBarItem();
       this.status.addClass('surge-sync-status','mod-clickable');
@@ -64,7 +60,7 @@ export default class SurgePlugin extends Plugin {
     try { return Boolean(this.app.secretStorage?.getSecret(this.secretId)); }
     catch { return false; }
   }
-  private showStatus(label:string, detail='点击从 Surge 同步') {
+  private showStatus(label:string, detail='点击双向同步 Surge') {
     this.status?.setText(`Surge · ${label}`);
     this.status?.setAttribute('aria-label',detail);
     this.ribbon.setAttribute('aria-label',`Surge · ${label}，${detail}`);
@@ -158,6 +154,7 @@ export default class SurgePlugin extends Plugin {
         key=await deriveKey(passphrase,salt);
       }
       if(!key || revision!==this.revision) return;
+      if(passphrase) this.blobCache.clear();
       this.showStatus('同步中');
       // Download first. Validate both cached and new ciphertext before writing.
       const result=await exchange(server,token,rotated?0:cursor,[],salt);
@@ -166,16 +163,49 @@ export default class SurgePlugin extends Plugin {
         const received=new Set(result.ops.map((op:Op)=>op.id));
         if(!received.size || this.state.ops.some(op=>!received.has(op.id))) throw new Error('重置后的历史记录不完整，已停止同步');
       }
-      const ids=new Set(cached.map(op=>op.id));
-      const ops=[...cached, ...result.ops.filter((op:Op)=>!ids.has(op.id))];
-      const material=await materialize(ops,key);
+      const mergeOps=(base:Op[], incoming:Op[]) => {
+        const known=new Set(base.map(op=>op.id));
+        return [...base, ...incoming.filter(op=>!known.has(op.id))];
+      };
+      let ops=mergeOps(cached,result.ops);
+      let nextCursor=result.cursor;
+      const baseline=rotated?await materialize([],key):await materialize(cached,key);
+      let material=result.ops.length||rotated?await materialize(ops,key):baseline;
+      let adoptions=new Map<string,string>();
+      if(!rotated) {
+        const files=await this.readLocalNotes();
+        if(revision!==this.revision) return;
+        const local=planLocalChanges(baseline.notes, material.notes, files, this.state.folder, this.state.managedFolders);
+        adoptions=local.adoptions;
+        if(local.changes.length) {
+          const imported=new Map<string,{ id:string }>();
+          for(const change of local.changes as { id:string; path?:string; fields:Record<string,any> }[]) {
+            if(typeof change.fields.body==='string' && change.path) {
+              change.fields.body=await this.importLocalLinks(change.fields.body,change.path,{ key,salt,revision,imports:imported });
+              if(revision!==this.revision) return;
+            }
+          }
+          let clock=Math.max(this.state.clock, material.maxClock);
+          const pending:Op[]=[];
+          for(const change of local.changes) {
+            for(const [field,value] of Object.entries(change.fields)) {
+              pending.push(await makeOp(key,this.state.actor,++clock,change.id,field,value));
+            }
+            pending.push(await makeOp(key,this.state.actor,++clock,change.id,'updatedAt',Date.now()));
+          }
+          if(revision!==this.revision) return;
+          const uploaded=await exchange(server,token,nextCursor,pending,salt);
+          ops=mergeOps(mergeOps(ops,pending),uploaded.ops);
+          nextCursor=uploaded.cursor;
+          material=await materialize(ops,key);
+        }
+      }
       if(revision!==this.revision) return;
-      if(passphrase) this.blobCache.clear();
-      await this.toVault(material.notes as Map<string,Note>,key,revision,salt);
+      await this.toVault(material.notes as Map<string,Note>,key,revision,salt,adoptions);
       if(revision!==this.revision) return;
       const purged=new Set([...material.notes.values()].filter((note:Note)=>note.purged).map((note:Note)=>note.id));
       this.state.ops=ops.filter(op=>!purged.has(op.noteId)||op.field==='purged');
-      this.state.cursor=result.cursor;
+      this.state.cursor=nextCursor;
       this.state.clock=Math.max(this.state.clock,material.maxClock);
       this.state.salt=salt;
       await this.save();
@@ -202,7 +232,89 @@ export default class SurgePlugin extends Plugin {
       this.lastError=message;
     } finally { this.busy=false; }
   }
-  private async toVault(notes:Map<string,Note>, key:CryptoKey, revision:number, salt:string) {
+  private localAttachmentFile(notePath:string, target:string, wiki:boolean):TFile|null {
+    const value=target.trim();
+    if(!value || /^[a-z][a-z0-9+.-]*:/i.test(value) || value.startsWith('#')) return null;
+    const candidates:string[]=[];
+    if(wiki) {
+      const resolved=resolveVaultPath(notePath,value);
+      candidates.push(value.replace(/^\//,''), resolved || '');
+    } else {
+      const resolved=resolveVaultPath(notePath,value);
+      if(resolved) candidates.push(resolved);
+      if(value.startsWith('/')) candidates.push(value.slice(1));
+    }
+    const acceptable=(file:TFile|null):TFile|null => file && file.extension.toLowerCase()!=='md' && !isManagedAttachment(file.path) ? file : null;
+    for(const candidate of candidates) {
+      if(!candidate) continue;
+      const file=this.app.vault.getAbstractFileByPath(candidate);
+      const accepted=acceptable(file instanceof TFile?file:null);
+      if(accepted) return accepted;
+    }
+    if(!wiki) return null;
+    const base=value.slice(value.lastIndexOf('/')+1);
+    const matches=this.app.vault.getFiles().filter(file=>file.extension.toLowerCase()!=='md' && !isManagedAttachment(file.path) && (file.path===value || file.path.endsWith(`/${value}`) || file.path.slice(file.path.lastIndexOf('/')+1)===base));
+    return matches[0] || null;
+  }
+  private async importLocalAttachment(file:TFile, context:{ key:CryptoKey; salt:string; revision:number; imports:Map<string,{ id:string }> }):Promise<{ id:string }|null> {
+    const cached=context.imports.get(file.path);
+    if(cached) return cached;
+    const bytes=new Uint8Array(await this.app.vault.readBinary(file));
+    if(bytes.length>5*1024*1024) return null;
+    const name=file.path.slice(file.path.lastIndexOf('/')+1);
+    const extension=file.extension.toLowerCase();
+    const mimes:Record<string,string>={ png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',avif:'image/avif',svg:'image/svg+xml',pdf:'application/pdf',mp3:'audio/mpeg',m4a:'audio/mp4',wav:'audio/wav',ogg:'audio/ogg',webm:'audio/webm',mp4:'video/mp4',txt:'text/plain' };
+    const mime=mimes[extension] || 'application/octet-stream';
+    const kind=mime.startsWith('image/')?'image':mime.startsWith('audio/')?'audio':'file';
+    const payload={ kind, name, mime, data:bytesToUrl(bytes) };
+    const id=crypto.randomUUID();
+    const ciphertext=await encryptValue(context.key,payload);
+    if(context.revision!==this.revision) return null;
+    await uploadBlob(this.state.server,this.state.token,{ id, ciphertext },context.salt);
+    this.blobCache.set(id,{ bytes, extension:extensionFor(payload) });
+    const result={ id };
+    context.imports.set(file.path,result);
+    return result;
+  }
+  private async importLocalLinks(body:string, notePath:string, context:{ key:CryptoKey; salt:string; revision:number; imports:Map<string,{ id:string }> }):Promise<string> {
+    const pattern=/(!?)\[\[([^\]\n]+)\]\]|(!?)\[((?:\\.|[^\]\n])*)\]\(\s*<?([^)\n>]+?)>?\s*\)/g;
+    const pieces:string[]=[];
+    let last=0;
+    for(const match of body.matchAll(pattern)) {
+      const index=match.index ?? 0;
+      const original=match[0];
+      let image='', label='', target='', wiki=false;
+      if(match[2]!==undefined) {
+        wiki=true; image=match[1]; let inner=match[2];
+        const pipe=inner.indexOf('|');
+        if(pipe>=0) { target=inner.slice(0,pipe); label=inner.slice(pipe+1); }
+        else target=inner;
+        const hash=target.indexOf('#');
+        if(hash>=0) target=target.slice(0,hash);
+      } else {
+        image=match[3]; label=match[4]; target=match[5];
+        if(target.startsWith('surge-blob:')) continue;
+        target=target.replace(/\s+["'][^"']*["']$/,'');
+      }
+      const file=this.localAttachmentFile(notePath,target,wiki);
+      if(!file) continue;
+      const imported=await this.importLocalAttachment(file,context);
+      if(!imported) continue;
+      if(context.revision!==this.revision) return body;
+      const text=(wiki ? (label && !/^\d+(?:x\d+)?$/.test(label) ? label : file.path.slice(file.path.lastIndexOf('/')+1)) : label.replace(/\\([\\\[\]])/g,'$1')).replace(/[\]\n]/g,'_');
+      pieces.push(body.slice(last,index),`${image}[${text}](surge-blob:${imported.id})`);
+      last=index+original.length;
+    }
+    if(!pieces.length) return body;
+    pieces.push(body.slice(last));
+    return pieces.join('');
+  }
+  private async readLocalNotes() {
+    const roots=this.state.managedFolders;
+    const allFiles=this.app.vault.getFiles();
+    return Promise.all(allFiles.filter(file=>file.extension==='md' && roots.some(root=>isInside(file.path,root)) && !roots.some(root=>isInside(file.path,`${root}/_attachments`) && isManagedAttachment(file.path))).map(async file=>({ path:file.path, content:await this.app.vault.read(file) })));
+  }
+  private async toVault(notes:Map<string,Note>, key:CryptoKey, revision:number, salt:string, adoptions=new Map<string,string>()) {
     const roots=this.state.managedFolders;
     const assets=new Map<string,Asset>();
     const referenced=attachmentIds(notes.values());
@@ -220,7 +332,7 @@ export default class SurgePlugin extends Plugin {
       assets.set(id,{ path:attachmentPath(this.state.folder,id,cached.extension), bytes:cached.bytes });
     }
     const allFiles=this.app.vault.getFiles();
-    const files=await Promise.all(allFiles.filter(file=>file.extension==='md' && roots.some(root=>isInside(file.path,root)) && !roots.some(root=>isInside(file.path,`${root}/_attachments`) && isManagedAttachment(file.path))).map(async file=>{ const content=await this.app.vault.read(file); return { path:file.path, id:surgeId(content,file.path), content }; }));
+    const files=await Promise.all(allFiles.filter(file=>file.extension==='md' && roots.some(root=>isInside(file.path,root)) && !roots.some(root=>isInside(file.path,`${root}/_attachments`) && isManagedAttachment(file.path))).map(async file=>{ const content=await this.app.vault.read(file); return { path:file.path, id:surgeId(content,file.path) || adoptions.get(file.path) || null, content }; }));
     const assetFiles=await Promise.all(allFiles.filter(file=>roots.some(root=>isInside(file.path,`${root}/_attachments`)) && isManagedAttachment(file.path)).map(async file=>({ path:file.path, bytes:new Uint8Array(await this.app.vault.readBinary(file)) })));
     if(revision!==this.revision) return;
     const plan=planSync(notes.values(),files,this.state.folder,assets);
@@ -272,7 +384,7 @@ export default class SurgePlugin extends Plugin {
 
 class SurgeSettings extends PluginSettingTab {
   constructor(app:App, private plugin:SurgePlugin) { super(app,plugin); }
-  display() { const el=this.containerEl; el.empty(); el.createEl('h2',{text:'Surge 单向同步'});
+  display() { const el=this.containerEl; el.empty(); el.createEl('h2',{text:'Surge 双向同步'});
     new Setting(el).setName('服务器地址').setDesc('请使用 HTTPS 地址').addText(t=>t.setPlaceholder('https://notes.example.com').setValue(this.plugin.state.server).onChange(v=>this.plugin.setConnection('server',v.trim().replace(/\/$/,''))));
     new Setting(el).setName('访问令牌').setDesc('与 Docker 的 SURGE_TOKEN 相同，保存在本机插件数据中').addText(t=>{
       t.inputEl.type='password';
@@ -304,6 +416,6 @@ class SurgeSettings extends PluginSettingTab {
     }
     let folderValue=this.plugin.state.folder;
     new Setting(el).setName('笔记保存位置').setDesc('库内文件夹路径，例如：资料/Surge。保存后迁移已有同步笔记。').addText(t=>t.setValue(folderValue).onChange(v=>{ folderValue=v; })).addButton(b=>b.setButtonText('保存并迁移').onClick(async()=>{ try { await this.plugin.setFolder(folderValue); } catch(e:any) { new Notice(`Surge: ${e.message}`,5000); } }));
-    new Setting(el).setName('仅本次解锁').setDesc('只同步普通笔记，不同步待办和思维导图；图片和文件放在所选目录的 _attachments/ 中。源端删除会移除对应笔记和无引用附件。').addButton(b=>b.setButtonText('输入加密口令').onClick(()=>this.plugin.promptUnlock()));
+    new Setting(el).setName('仅本次解锁').setDesc('双向同步普通笔记，不同步待办和思维导图；Obsidian 中的编辑、新建、移动和删除会加密回传。图片和文件放在所选目录的 _attachments/ 中。').addButton(b=>b.setButtonText('输入加密口令').onClick(()=>this.plugin.promptUnlock()));
   }
 }

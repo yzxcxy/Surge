@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planSync, planAttachments, notePath, renderNote, attachmentIds, attachmentPath, extensionFor, normalizeOutputFolder } from '../obsidian/sync-plan.mjs';
+import { planSync, planAttachments, planLocalChanges, parseLocalNote, renderNote, notePath, attachmentIds, attachmentPath, extensionFor, normalizeOutputFolder, surgeId } from '../obsidian/sync-plan.mjs';
 import { exchange } from '../web/core.mjs';
 
 const id = '11111111-1111-4111-8111-111111111111';
@@ -112,4 +112,31 @@ test('download-only exchange sends no operations to the server', async () => {
     await exchange('https://example.test','token',0,[]);
     assert.deepEqual(requests, [{ url:'https://example.test/api/ops?after=0', method:'GET' }]);
   } finally { globalThis.fetch=previous; }
+});
+
+
+test('local parsing round-trips titles, folders, bodies and relative attachment links', () => {
+  const imageId='33333333-3333-4333-8333-333333333333';
+  const source={ ...note, body:`图片\n![截图](surge-blob:${imageId})` };
+  const asset=new Map([[imageId,{ path:attachmentPath('Surge',imageId,'png'), bytes:new Uint8Array([1]) }]]);
+  const path=notePath(source);
+  const rendered=renderNote(source,'Surge',asset,path);
+  assert.equal(surgeId(rendered,path),id);
+  assert.deepEqual(parseLocalNote(rendered,path,'Surge',source,['Surge']),{ title:source.title, body:source.body, folder:source.folder });
+  assert.deepEqual(parseLocalNote(rendered.replace('# 正文','# 新标题'),path,'Surge',source,['Surge']).title,'新标题');
+  assert.equal(parseLocalNote(rendered,'Surge/个人/新文件名.md','Surge',source,['Surge']).title,'新文件名');
+  assert.equal(parseLocalNote(rendered,'Surge/个人/新文件名.md','Surge',source,['Surge']).folder,'个人');
+});
+
+test('local changes become operations while untouched files stay quiet', () => {
+  const baseline=[note];
+  const unchanged=planLocalChanges(baseline,baseline,[{ path:notePath(note), content:renderNote(note) }],'Surge',['Surge']);
+  assert.deepEqual(unchanged.changes,[]);
+  const edited=planLocalChanges(baseline,baseline,[{ path:notePath(note), content:renderNote(note).replace('最新内容','本地修改') }],'Surge',['Surge']);
+  assert.deepEqual(edited.changes,[{ id, path:notePath(note), fields:{ body:'本地修改' } }]);
+  const created=planLocalChanges(baseline,baseline,[{ path:notePath(note), content:renderNote(note) },{ path:'Surge/新笔记.md', content:'# 新笔记\n\n正文\n' }],'Surge',['Surge'],()=>oldId);
+  assert.deepEqual(created.adoptions.get('Surge/新笔记.md'),oldId);
+  assert.deepEqual(created.changes,[{ id:oldId, path:'Surge/新笔记.md', fields:{ title:'新笔记', body:'正文' } }]);
+  const removed=planLocalChanges(baseline,baseline,[],'Surge',['Surge']);
+  assert.deepEqual(removed.changes,[{ id, fields:{ deleted:true } }]);
 });

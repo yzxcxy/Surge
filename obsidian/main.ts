@@ -1,9 +1,9 @@
 import { App, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile } from 'obsidian';
 import { deriveKey, materialize, fetchInfo, exchange, downloadBlob, decryptValue, urlToBytes, makeOp, bytesToUrl, encryptValue, uploadBlob } from '../web/core.mjs';
-import { planSync, planAttachments, planLocalChanges, attachmentIds, attachmentPath, extensionFor, isInside, isManagedAttachment, normalizeOutputFolder, surgeId, resolveVaultPath } from './sync-plan.mjs';
+import { planSync, planAttachments, planLocalChanges, attachmentIds, attachmentPath, extensionFor, isInside, isManagedAttachment, normalizeOutputFolder, surgeId, resolveVaultPath, localNoteArchived, setNoteArchived } from './sync-plan.mjs';
 
 type Op = { id:string; noteId:string; field:string; clock:number; actor:string; ciphertext:string; localPending?:boolean };
-type Note = { id:string; title:string; body:string; folder:string; kind?:string; deleted:boolean; purged?:boolean };
+type Note = { id:string; title:string; body:string; folder:string; kind?:string; archived?:boolean; deleted:boolean; purged?:boolean };
 type State = { server:string; token:string; salt:string; actor:string; clock:number; cursor:number; ops:Op[]; folder:string; managedFolders:string[] };
 type Asset = { path:string; bytes:Uint8Array };
 const initial = ():State => ({ server:'', token:'', salt:'', actor:crypto.randomUUID(), clock:0, cursor:0, ops:[], folder:'Surge', managedFolders:['Surge'] });
@@ -33,6 +33,7 @@ export default class SurgePlugin extends Plugin {
     if(retained.length !== this.state.ops.length) { this.state.ops = retained; await this.save(); }
     this.addSettingTab(new SurgeSettings(this.app, this));
     this.addCommand({ id:'unlock-sync', name:'解锁并同步', callback:()=>this.promptUnlock() });
+    this.addCommand({ id:'toggle-archive', name:'归档 / 取消归档当前笔记', callback:()=>{ void this.toggleArchive(); } });
     this.ribbon=this.addRibbonIcon('refresh-cw', '双向同步 Surge', ()=>this.manualSync());
     if(Platform.isDesktop) {
       this.status=this.addStatusBarItem();
@@ -112,6 +113,21 @@ export default class SurgePlugin extends Plugin {
   private manualSync() {
     if(!this.key) return this.promptUnlock();
     if(this.canStart()) void this.sync(true);
+  }
+  async toggleArchive() {
+    if(!this.canStart()) return;
+    if(!this.key) { this.promptUnlock(); return; }
+    const file=this.app.workspace.getActiveFile?.();
+    if(!(file instanceof TFile) || file.extension!=='md') { new Notice('请先打开一篇 Surge 管理的 Markdown 笔记'); return; }
+    const content=await this.app.vault.read(file);
+    const id=surgeId(content,file.path);
+    if(!id) { new Notice('当前笔记不是 Surge 管理的笔记'); return; }
+    const root=this.state.managedFolders.find(folder=>isInside(file.path,folder)) || this.state.folder;
+    const archived=localNoteArchived(content,file.path,root);
+    const next=setNoteArchived(content,!archived,id);
+    if(next!==content) await this.app.vault.modify(file,next);
+    await this.sync(false);
+    new Notice(archived?'Surge 已取消归档':'Surge 已归档',2000);
   }
   async unlock(passphrase:string, remember=false) {
     if(!this.canStart()) return;
@@ -416,6 +432,6 @@ class SurgeSettings extends PluginSettingTab {
     }
     let folderValue=this.plugin.state.folder;
     new Setting(el).setName('笔记保存位置').setDesc('库内文件夹路径，例如：资料/Surge。保存后迁移已有同步笔记。').addText(t=>t.setValue(folderValue).onChange(v=>{ folderValue=v; })).addButton(b=>b.setButtonText('保存并迁移').onClick(async()=>{ try { await this.plugin.setFolder(folderValue); } catch(e:any) { new Notice(`Surge: ${e.message}`,5000); } }));
-    new Setting(el).setName('仅本次解锁').setDesc('双向同步普通笔记，不同步待办和思维导图；Obsidian 中的编辑、新建、移动和删除会加密回传。图片和文件放在所选目录的 _attachments/ 中。').addButton(b=>b.setButtonText('输入加密口令').onClick(()=>this.plugin.promptUnlock()));
+    new Setting(el).setName('仅本次解锁').setDesc('双向同步普通笔记，不同步待办和思维导图；Obsidian 中的编辑、新建、移动、删除和归档会加密回传。归档笔记放在所选目录的 归档/ 文件夹中，也可用“归档 / 取消归档当前笔记”命令切换。图片和文件放在所选目录的 _attachments/ 中。').addButton(b=>b.setButtonText('输入加密口令').onClick(()=>this.plugin.promptUnlock()));
   }
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planSync, planAttachments, planLocalChanges, parseLocalNote, renderNote, notePath, attachmentIds, attachmentPath, extensionFor, normalizeOutputFolder, surgeId } from '../obsidian/sync-plan.mjs';
+import { planSync, planAttachments, planLocalChanges, parseLocalNote, renderNote, notePath, attachmentIds, attachmentPath, extensionFor, normalizeOutputFolder, surgeId, localNoteArchived, setNoteArchived } from '../obsidian/sync-plan.mjs';
 import { exchange } from '../web/core.mjs';
 
 const id = '11111111-1111-4111-8111-111111111111';
@@ -122,7 +122,7 @@ test('local parsing round-trips titles, folders, bodies and relative attachment 
   const path=notePath(source);
   const rendered=renderNote(source,'Surge',asset,path);
   assert.equal(surgeId(rendered,path),id);
-  assert.deepEqual(parseLocalNote(rendered,path,'Surge',source,['Surge']),{ title:source.title, body:source.body, folder:source.folder });
+  assert.deepEqual(parseLocalNote(rendered,path,'Surge',source,['Surge']),{ title:source.title, body:source.body, folder:source.folder, archived:false });
   assert.deepEqual(parseLocalNote(rendered.replace('# 正文','# 新标题'),path,'Surge',source,['Surge']).title,'新标题');
   assert.equal(parseLocalNote(rendered,'Surge/个人/新文件名.md','Surge',source,['Surge']).title,'新文件名');
   assert.equal(parseLocalNote(rendered,'Surge/个人/新文件名.md','Surge',source,['Surge']).folder,'个人');
@@ -139,4 +139,28 @@ test('local changes become operations while untouched files stay quiet', () => {
   assert.deepEqual(created.changes,[{ id:oldId, path:'Surge/新笔记.md', fields:{ title:'新笔记', body:'正文' } }]);
   const removed=planLocalChanges(baseline,baseline,[],'Surge',['Surge']);
   assert.deepEqual(removed.changes,[{ id, fields:{ deleted:true } }]);
+});
+
+
+test('archived notes use the 归档 folder and folder or property toggles both work', () => {
+  const archived={ ...note, archived:true };
+  const archivedPath=notePath(archived);
+  assert.equal(archivedPath,'Surge/归档/工作/正文.md');
+  const rendered=renderNote(archived);
+  assert.doesNotMatch(rendered,/surge-archived/);
+  const parsed=parseLocalNote(rendered,archivedPath,'Surge',archived,['Surge']);
+  assert.equal(parsed.archived,true);
+  assert.equal(parsed.folder,'工作');
+  assert.equal(localNoteArchived(rendered,archivedPath,'Surge'),true);
+  // Moving the file back out of 归档/ unarchives it.
+  const moved=parseLocalNote(rendered,notePath(note),'Surge',archived,['Surge']);
+  assert.equal(moved.archived,false);
+  assert.equal(moved.folder,'工作');
+  // An explicit property overrides the folder until the next sync moves it.
+  assert.equal(localNoteArchived(setNoteArchived(rendered,false),archivedPath,'Surge'),false);
+  assert.equal(localNoteArchived(setNoteArchived(renderNote(note),true),notePath(note),'Surge'),true);
+  const unarchive=planLocalChanges([archived],[archived],[{ path:archivedPath, content:setNoteArchived(rendered,false) }],'Surge',['Surge']);
+  assert.deepEqual(unarchive.changes,[{ id, path:archivedPath, fields:{ archived:false } }]);
+  const archive=planLocalChanges([note],[note],[{ path:notePath(note), content:setNoteArchived(renderNote(note),true) }],'Surge',['Surge']);
+  assert.deepEqual(archive.changes,[{ id, path:notePath(note), fields:{ archived:true } }]);
 });

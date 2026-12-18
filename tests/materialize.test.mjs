@@ -9,7 +9,7 @@ async function reference(ops, key) {
     maxClock = Math.max(maxClock, op.clock);
     let note = notes.get(op.noteId);
     if (!note) {
-      note = { id: op.noteId, title: '', body: '', folder: '', pinned: false, deleted: false, purged: false, kind: 'note', reminderAt: 0, reminderRule: 'none', reminderLunar: false, background: 'paper', updatedAt: 0, stamps: {} };
+      note = { id: op.noteId, title: '', body: '', folder: '', pinned: false, archived: false, deleted: false, purged: false, kind: 'note', reminderAt: 0, reminderRule: 'none', reminderLunar: false, background: 'paper', updatedAt: 0, stamps: {} };
       notes.set(op.noteId, note);
     }
     if (wins(op, note.stamps[op.field])) {
@@ -27,7 +27,7 @@ test('current state matches sequential replay with unordered edits and ties', as
     ['a', 'title', 1, 'a', 'old'], ['a', 'body', 5, 'a', 'body'],
     ['a', 'title', 4, 'a', 'new'], ['b', 'title', 1, 'a', 'removed'],
     ['a', 'title', 4, 'b', 'tie winner'], ['a', 'title', 4, 'b', 'duplicate stamp'],
-    ['a', 'folder', 2, 'a', 'work'], ['b', 'purged', 3, 'b', true],
+    ['a', 'folder', 2, 'a', 'work'], ['a', 'archived', 3, 'a', true], ['b', 'purged', 3, 'b', true],
     ['a', 'body', 2, 'b', 'older body'], ['a', 'updatedAt', 6, 'a', 1234],
   ];
   const ops = await Promise.all(specs.map(([id, field, clock, actor, value]) => makeOp(key, actor, clock, id, field, value)));

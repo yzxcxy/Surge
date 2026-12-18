@@ -57,7 +57,7 @@ function fixture() {
     f.plugin=new module.exports.default();
     f.plugin.app={
       secretStorage:f.storage,
-      workspace:{ onLayoutReady(fn){ f.ready=fn; } },
+      workspace:{ onLayoutReady(fn){ f.ready=fn; }, getActiveFile:()=>f.activeFile || null },
       vault:{ getFiles:()=>[], getAbstractFileByPath:()=>true, create:path=>f.created.push(path) }
     };
     await f.plugin.onload();
@@ -414,4 +414,38 @@ test('local new notes upload referenced non-managed attachments as encrypted blo
   await f.tick();
   assert.equal(f.posts.length,posts);
   assert.equal(f.blobs.size,2);
+});
+
+test('archived notes move into the 归档 folder and the plugin command toggles it', async () => {
+  const f=bidirectionalFixture();
+  const key=await deriveKey(phrase,salt);
+  const noteId=crypto.randomUUID();
+  const actor=crypto.randomUUID();
+  f.ops.push(
+    await makeOp(key,actor,1,noteId,'title','归档笔记'),
+    await makeOp(key,actor,2,noteId,'body','内容'),
+    await makeOp(key,actor,3,noteId,'archived',true)
+  );
+  await f.load();
+  await f.plugin.unlock(phrase,true);
+  const archivedPath='Surge/归档/归档笔记.md';
+  assert.match(f.content(archivedPath),/^---\nsurge-id: [a-f0-9-]+\n---/);
+  assert.doesNotMatch(f.content(archivedPath),/surge-archived/);
+
+  // Moving the file out of 归档/ in Obsidian uploads archived=false.
+  f.rename(archivedPath,'Surge/归档笔记.md');
+  await f.tick();
+  let material=await materialize(f.ops,key);
+  assert.equal(material.notes.get(noteId).archived,false);
+  assert.equal(f.content('Surge/归档笔记.md')!==undefined,true);
+  const uploaded=f.posts.at(-1).find(op=>op.field==='archived');
+  assert.equal(await decryptValue(key,uploaded.ciphertext),false);
+
+  // The toggle command archives it again, moving the managed file into 归档/.
+  f.plugin.app.workspace.getActiveFile=()=>f.plugin.app.vault.getAbstractFileByPath('Surge/归档笔记.md');
+  await f.plugin.toggleArchive();
+  material=await materialize(f.ops,key);
+  assert.equal(material.notes.get(noteId).archived,true);
+  assert.ok(f.content(archivedPath));
+  assert.equal(f.content('Surge/归档笔记.md'),undefined);
 });

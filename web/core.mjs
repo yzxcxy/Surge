@@ -1,6 +1,6 @@
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-export const fields = ['title', 'body', 'folder', 'pinned', 'deleted', 'purged', 'kind', 'reminderAt', 'reminderRule', 'reminderLunar', 'background', 'updatedAt'];
+export const fields = ['title', 'body', 'folder', 'pinned', 'archived', 'deleted', 'purged', 'kind', 'reminderAt', 'reminderRule', 'reminderLunar', 'background', 'updatedAt'];
 export const bytesToUrl = bytes => {
   let binary = '';
   for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
@@ -67,7 +67,7 @@ export async function materialize(ops, key) {
     maxClock = Math.max(maxClock, op.clock);
     let note = notes.get(op.noteId);
     if (!note) {
-      note = { id: op.noteId, title: '', body: '', folder: '', pinned: false, deleted: false, purged: false, kind: 'note', reminderAt: 0, reminderRule: 'none', reminderLunar: false, background: 'paper', updatedAt: 0, stamps: {} };
+      note = { id: op.noteId, title: '', body: '', folder: '', pinned: false, archived: false, deleted: false, purged: false, kind: 'note', reminderAt: 0, reminderRule: 'none', reminderLunar: false, background: 'paper', updatedAt: 0, stamps: {} };
       notes.set(op.noteId, note);
       winners.set(op.noteId, new Map());
     }

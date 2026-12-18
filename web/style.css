@@ -206,11 +206,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .editor-toolbar button svg { width: 27px; height: 27px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .editor-toolbar button circle:not(:first-child) { stroke: currentColor; }
 .editor-toolbar button:active { background: #fff5d6; color: #d59a00; }
+.editor-toolbar button:disabled { opacity: .28; }
 .editor.keyboard-open .editor-toolbar { padding-bottom: 7px; }
 #show-format, #hide-format { position: sticky; right: 0; z-index: 1; margin-left: auto; background: #fffffff0; box-shadow: -6px 0 12px #fff9; }
 #show-format { font-size: 26px; font-weight: 500; }
 .format-toolbar button { font-size: 19px; font-weight: 500; }
-.format-toolbar button:first-child, .format-toolbar button:nth-child(2) { font-size: 16px; font-weight: 700; }
+.format-toolbar button[data-format="h1"], .format-toolbar button[data-format="h2"] { font-size: 16px; font-weight: 700; }
 .format-toolbar button:last-child { font-size: 31px; font-weight: 300; }
 .format-toolbar button svg { width: 25px; height: 25px; }
 .background-strip { position: absolute; z-index: 5; right: 0; bottom: calc(65px + max(env(safe-area-inset-bottom), var(--keyboard-inset, 0px))); left: 0; display: flex; gap: 11px; padding: 15px 20px; overflow-x: auto; border-top: 1px solid #eee; background: #ffffffed; box-shadow: 0 -8px 24px #0000000a; scrollbar-width: none; }
@@ -238,6 +239,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .settings-group h3 { margin: 0 0 18px; font-size: 16px; }
 .settings-link { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 3px 0; border: 0; background: none; color: #333; text-align: left; font-size: 15px; }
 .settings-link span:last-child { color: #999; font-size: 23px; line-height: 1; }
+.settings-group .settings-link + .settings-link { margin-top: 14px; }
 .update-status { min-height: 18px; margin: 11px 0 0; color: #777; font-size: 13px; }
 #open-update { width: 100%; margin-top: 12px; }
 .settings-group summary { display: flex; align-items: center; justify-content: space-between; list-style: none; cursor: pointer; }

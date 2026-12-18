@@ -26,6 +26,36 @@ export const surgeId = (text, path) => {
   return property || idInPathPattern.exec(path)?.[1] || null;
 };
 
+export const ARCHIVE_FOLDER = '归档';
+const frontmatterOf = text => normalizeText(text).match(/^---\n([\s\S]*?)\n---(?:\n|$)/)?.[1] || null;
+const archiveProperty = text => {
+  const match = /^surge-archived\s*:\s*["']?(true|false)["']?\s*$/mi.exec(frontmatterOf(text) || '');
+  return match ? match[1].toLowerCase() === 'true' : null;
+};
+export const isArchivedPath = (path, root) => {
+  const rootValue = normalizeRoot(root);
+  const relative = path.startsWith(`${rootValue}/`) ? path.slice(rootValue.length + 1) : path;
+  return relative.startsWith(`${ARCHIVE_FOLDER}/`);
+};
+export const localNoteArchived = (text, path = '', root = '') => {
+  const property = archiveProperty(text);
+  if (property !== null) return property;
+  return Boolean(path && root && isArchivedPath(path, root));
+};
+export function setNoteArchived(content, archived, id = '') {
+  const text = normalizeText(content);
+  const match = text.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  if (match) {
+    const lines = match[1].split('\n').filter(line => !/^surge-archived\s*:/i.test(line));
+    lines.push(`surge-archived: ${archived ? 'true' : 'false'}`);
+    const body = text.slice(match[0].length);
+    return `---\n${lines.join('\n')}\n---\n${body}`;
+  }
+  if (!archived) return text;
+  const frontmatter = id ? `surge-id: ${id}\nsurge-archived: true` : 'surge-archived: true';
+  return `---\n${frontmatter}\n---\n${text}`;
+}
+
 // Resolve a markdown link target relative to the note file inside the vault.
 export function resolveVaultPath(fromPath, target) {
   const value = String(target || '').trim();
@@ -68,7 +98,8 @@ export function localLinksToBlobs(body, filePath, roots = []) {
 export function parseLocalNote(content, path, root, baseline = null, managedRoots = [root]) {
   const roots = [...new Set([root, ...(managedRoots || [])].map(normalizeRoot).filter(Boolean))];
   const folderRoot = roots.slice().sort((a, b) => b.length - a.length).find(value => path.startsWith(`${value}/`)) || normalizeRoot(root);
-  const relative = path.startsWith(`${folderRoot}/`) ? path.slice(folderRoot.length + 1) : path;
+  const rawRelative = path.startsWith(`${folderRoot}/`) ? path.slice(folderRoot.length + 1) : path;
+  const relative = rawRelative.startsWith(`${ARCHIVE_FOLDER}/`) ? rawRelative.slice(ARCHIVE_FOLDER.length + 1) : rawRelative;
   const slash = relative.lastIndexOf('/');
   const folder = slash >= 0 ? relative.slice(0, slash) : '';
   const filename = relative.slice(slash + 1);
@@ -86,7 +117,8 @@ export function parseLocalNote(content, path, root, baseline = null, managedRoot
   }
   if (rest.endsWith('\n')) rest = rest.slice(0, -1);
   const body = localLinksToBlobs(rest, path, roots);
-  if (!baseline) return { title: heading !== null ? heading : stem, body, folder };
+  const archived = localNoteArchived(content, path, folderRoot);
+  if (!baseline) return { title: heading !== null ? heading : stem, body, folder, archived };
   const renderedTitle = baseline.title || '未命名笔记';
   const legacy = path.endsWith(`--${baseline.id}.md`);
   const basePath = notePath(baseline, folderRoot);
@@ -95,7 +127,7 @@ export function parseLocalNote(content, path, root, baseline = null, managedRoot
   const filenameChanged = !legacy && stem !== baseStem && !numbered;
   const headingChanged = heading !== null && heading !== renderedTitle;
   const title = headingChanged ? heading : filenameChanged ? stem : baseline.title;
-  return { title, body, folder };
+  return { title, body, folder, archived };
 }
 
 // Compare vault files with the last materialized history. Local edits, moves,
@@ -137,6 +169,7 @@ export function planLocalChanges(baselineNotes, knownNotes, files, root, managed
     grouped.set(newId, [entry]);
     const fields = { title: parsed.title, body: parsed.body };
     if (parsed.folder) fields.folder = parsed.folder;
+    if (parsed.archived) fields.archived = true;
     changes.push({ id: newId, path: file.path, fields });
   }
   for (const [id, note] of active) {
@@ -155,6 +188,7 @@ export function planLocalChanges(baselineNotes, knownNotes, files, root, managed
     if (parsed.title !== note.title) fields.title = parsed.title;
     if (parsed.body !== String(note.body ?? '')) fields.body = parsed.body;
     if (parsed.folder !== String(note.folder ?? '')) fields.folder = parsed.folder;
+    if (parsed.archived !== !!note.archived) fields.archived = parsed.archived;
     if (Object.keys(fields).length) changes.push({ id, path: chosen.path, fields });
   }
   return { files: outputFiles, changes, adoptions };
@@ -178,7 +212,8 @@ export const extensionFor = payload => {
 
 export const notePath = (note, folder = 'Surge', number = 1) => {
   const category = String(note.folder || '').split('/').filter(Boolean).map(safeSegment);
-  return [normalizeOutputFolder(folder), ...category, `${safeSegment(note.title)}${number > 1 ? ` (${number})` : ''}.md`].join('/');
+  const archive = note.archived ? [ARCHIVE_FOLDER] : [];
+  return [normalizeOutputFolder(folder), ...archive, ...category, `${safeSegment(note.title)}${number > 1 ? ` (${number})` : ''}.md`].join('/');
 };
 
 const relativePath = (from, to) => {

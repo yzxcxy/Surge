@@ -21,6 +21,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
 .app { display: flex; min-height: 100dvh; }
+@media (min-width: 801px) {
+  .app { height: 100dvh; overflow: hidden; }
+  .sidebar { overflow-y: auto; overscroll-behavior: contain; }
+  .main { height: 100dvh; overflow-y: auto; overscroll-behavior: contain; }
+}
 .sidebar { width: 232px; flex: none; display: flex; flex-direction: column; padding: 32px 14px 20px; background: #fff; border-right: 1px solid #ededed; }
 .logo { padding: 0 16px; margin-bottom: 44px; font-size: 25px; letter-spacing: -.8px; }
 .side-section { margin: 18px 16px 8px; color: #999; font-size: 12px; }

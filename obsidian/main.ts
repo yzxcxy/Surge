@@ -1,12 +1,13 @@
 import { App, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFile } from 'obsidian';
 import { deriveKey, materialize, fetchInfo, exchange, downloadBlob, decryptValue, urlToBytes, makeOp, bytesToUrl, encryptValue, uploadBlob } from '../web/core.mjs';
 import { planSync, planAttachments, planLocalChanges, attachmentIds, attachmentPath, extensionFor, isInside, isManagedAttachment, normalizeOutputFolder, surgeId, resolveVaultPath, localNoteArchived, setNoteArchived } from './sync-plan.mjs';
+import { thinoSettingsFromPluginData, thinoTargetPath, thinoFileTemplate, insertThinoMemo } from './thino.mjs';
 
 type Op = { id:string; noteId:string; field:string; clock:number; actor:string; ciphertext:string; localPending?:boolean };
 type Note = { id:string; title:string; body:string; folder:string; kind?:string; archived?:boolean; deleted:boolean; purged?:boolean };
-type State = { server:string; token:string; salt:string; actor:string; clock:number; cursor:number; ops:Op[]; folder:string; managedFolders:string[] };
+type State = { server:string; token:string; salt:string; actor:string; clock:number; cursor:number; ops:Op[]; folder:string; managedFolders:string[]; thinoImported:string[] };
 type Asset = { path:string; bytes:Uint8Array };
-const initial = ():State => ({ server:'', token:'', salt:'', actor:crypto.randomUUID(), clock:0, cursor:0, ops:[], folder:'Surge', managedFolders:['Surge'] });
+const initial = ():State => ({ server:'', token:'', salt:'', actor:crypto.randomUUID(), clock:0, cursor:0, ops:[], folder:'Surge', managedFolders:['Surge'], thinoImported:[] });
 
 class PassphraseModal extends Modal {
   constructor(app:App, private onSubmit:(value:string)=>void) { super(app); }
@@ -34,6 +35,7 @@ export default class SurgePlugin extends Plugin {
     this.addSettingTab(new SurgeSettings(this.app, this));
     this.addCommand({ id:'unlock-sync', name:'解锁并同步', callback:()=>this.promptUnlock() });
     this.addCommand({ id:'toggle-archive', name:'归档 / 取消归档当前笔记', callback:()=>{ void this.toggleArchive(); } });
+    this.addCommand({ id:'import-memos-thino', name:'手动导入 Surge 随笔到 Thino（增量）', callback:()=>{ void this.importMemosToThino(); } });
     this.ribbon=this.addRibbonIcon('refresh-cw', '双向同步 Surge', ()=>this.manualSync());
     if(Platform.isDesktop) {
       this.status=this.addStatusBarItem();
@@ -128,6 +130,59 @@ export default class SurgePlugin extends Plugin {
     if(next!==content) await this.app.vault.modify(file,next);
     await this.sync(false);
     new Notice(archived?'Surge 已取消归档':'Surge 已归档',2000);
+  }
+  async importMemosToThino() {
+    if(!this.canStart()) return;
+    if(!this.key) { this.promptUnlock(); return; }
+    await this.sync(false);
+    if(!this.key || this.unloaded) return;
+    const key=this.key;
+    try {
+      const material=await materialize(this.state.ops,key);
+      const imported=new Set(this.state.thinoImported || []);
+      const memos=[...material.notes.values()].filter((note:any)=>note.kind==='memo'&&!note.deleted&&!note.purged&&!note.archived&&!imported.has(note.id)&&String(note.body||'').trim());
+      if(!memos.length){ new Notice('没有新的 Surge 随笔可导入 Thino',3000); return; }
+      memos.sort((a:any,b:any)=>(Number(a.updatedAt)||0)-(Number(b.updatedAt)||0)||String(a.id).localeCompare(String(b.id)));
+      let pluginData:any={};
+      try { pluginData=JSON.parse(await this.app.vault.adapter.read('.obsidian/plugins/obsidian-memos/data.json')); } catch {}
+      const settings=thinoSettingsFromPluginData(pluginData);
+      const grouped=new Map<string,{ content:string; ids:string[] }>();
+      for(const note of memos) {
+        const timestamp=Number(note.updatedAt)||Date.now();
+        const path=thinoTargetPath(timestamp,settings);
+        let entry=grouped.get(path);
+        if(!entry) {
+          const existing=this.app.vault.getAbstractFileByPath(path);
+          let content:string;
+          if(existing instanceof TFile) content=await this.app.vault.read(existing);
+          else if(existing) throw new Error(`Thino 路径被占用：${path}`);
+          else content=thinoFileTemplate(timestamp,settings.granularity);
+          entry={ content, ids:[] };
+          grouped.set(path,entry);
+        }
+        entry.content=insertThinoMemo(entry.content,timestamp,String(note.body||''),settings);
+        entry.ids.push(note.id);
+      }
+      let count=0;
+      for(const [path,entry] of grouped) {
+        const existing=this.app.vault.getAbstractFileByPath(path);
+        if(existing instanceof TFile) await this.app.vault.modify(existing,entry.content);
+        else if(existing) throw new Error(`Thino 路径被占用：${path}`);
+        else {
+          const slash=path.lastIndexOf('/');
+          if(slash>0) await this.ensureFolder(path.slice(0,slash));
+          await this.app.vault.create(path,entry.content);
+        }
+        const nextImported=new Set(this.state.thinoImported || []);
+        for(const id of entry.ids) nextImported.add(id);
+        this.state.thinoImported=[...nextImported];
+        await this.save();
+        count += entry.ids.length;
+      }
+      new Notice(`已增量导入 ${count} 条随笔到 Thino`,3000);
+    } catch(e:any) {
+      new Notice(`导入 Thino 失败：${e.message}`,5000);
+    }
   }
   async unlock(passphrase:string, remember=false) {
     if(!this.canStart()) return;
@@ -432,6 +487,7 @@ class SurgeSettings extends PluginSettingTab {
     }
     let folderValue=this.plugin.state.folder;
     new Setting(el).setName('笔记保存位置').setDesc('库内文件夹路径，例如：资料/Surge。保存后迁移已有同步笔记。').addText(t=>t.setValue(folderValue).onChange(v=>{ folderValue=v; })).addButton(b=>b.setButtonText('保存并迁移').onClick(async()=>{ try { await this.plugin.setFolder(folderValue); } catch(e:any) { new Notice(`Surge: ${e.message}`,5000); } }));
-    new Setting(el).setName('仅本次解锁').setDesc('双向同步普通笔记，不同步待办和思维导图；Obsidian 中的编辑、新建、移动、删除和归档会加密回传。归档笔记放在所选目录的 归档/ 文件夹中，也可用“归档 / 取消归档当前笔记”命令切换。图片和文件放在所选目录的 _attachments/ 中。').addButton(b=>b.setButtonText('输入加密口令').onClick(()=>this.plugin.promptUnlock()));
+    new Setting(el).setName('导入随笔到 Thino').setDesc('手动将尚未导入的 Surge 无标题随笔增量写入 Obsidian Thino 的日记文件，不会重复导入已处理随笔。').addButton(b=>b.setButtonText('手动增量导入').onClick(()=>{ void this.plugin.importMemosToThino(); }));
+    new Setting(el).setName('仅本次解锁').setDesc('双向同步普通笔记，不同步待办、思维导图和随笔；Obsidian 中的编辑、新建、移动、删除和归档会加密回传。归档笔记放在所选目录的 归档/ 文件夹中，也可用“归档 / 取消归档当前笔记”命令切换。图片和文件放在所选目录的 _attachments/ 中。').addButton(b=>b.setButtonText('输入加密口令').onClick(()=>this.plugin.promptUnlock()));
   }
 }

@@ -20,6 +20,7 @@
       <div class="logo"><b>Surge</b></div>
       <div class="side-section">笔记</div>
       <button class="nav active" data-view="all">▤ <span>全部笔记</span></button>
+      <button class="nav" data-tab="memos"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg><span>随笔</span></button>
       <div class="side-section folder-head">分类 <button id="add-folder" title="新建分类" aria-label="新建分类">＋</button></div>
       <div id="folders"></div>
       <div class="sidebar-bottom"><span id="sync-dot"></span><span id="sync-label">离线可用</span><button id="settings" title="连接设置">⚙</button></div>
@@ -32,11 +33,18 @@
         <div id="category-strip" class="category-strip" aria-label="分类筛选"></div>
         <div id="notes" class="note-grid"></div>
         <div id="todos" class="todo-list" hidden></div>
+        <div id="memos" class="memo-view" hidden>
+          <section class="memo-composer">
+            <textarea id="memo-input" rows="3" placeholder="记录此刻的想法…" aria-label="随笔内容"></textarea>
+            <div class="memo-composer-footer"><span class="memo-hint">Ctrl / ⌘ + Enter 发布</span><button id="memo-submit" class="primary" disabled>发布</button></div>
+          </section>
+          <div id="memo-list" class="memo-list"></div>
+        </div>
         <div id="empty" class="empty" hidden>还没有笔记</div>
       </div>
       <button id="fab" aria-label="新建笔记">＋</button>
       <div id="batch-bar" class="batch-bar" hidden><button id="batch-cancel" aria-label="取消选择">×</button><span id="batch-count">已选 0 项</span><button id="batch-pin" aria-label="置顶" title="置顶"><svg viewBox="0 0 24 24"><path d="M8 3h8l-1 6 3 3v2H6v-2l3-3-1-6Zm4 11v7"/></svg></button><button id="batch-move" aria-label="移动到" title="移动到"><svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3zM14 5h7v4"/></svg></button><button id="batch-archive" aria-label="归档" title="归档"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v4H3zM5 8v11h14V8M9 12h6"/></svg></button><button id="batch-restore" aria-label="恢复" title="恢复" hidden>↶</button><button id="batch-delete" aria-label="删除" title="删除"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v6m4-6v6"/></svg></button></div>
-      <nav id="tabbar" class="tabbar" aria-label="内容类型"><button data-tab="notes" class="active"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg><span>笔记</span></button><button data-tab="todos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="m8 9 1.5 1.5L12 8M14 9h3M8 16h9"/></svg><span>待办</span></button></nav>
+      <nav id="tabbar" class="tabbar" aria-label="内容类型"><button data-tab="notes" class="active"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg><span>笔记</span></button><button data-tab="memos"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg><span>随笔</span></button><button data-tab="todos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="m8 9 1.5 1.5L12 8M14 9h3M8 16h9"/></svg><span>待办</span></button></nav>
     </main>
     <section id="category-panel" class="category-panel" aria-label="分类" hidden>
       <header><button id="category-back" aria-label="返回笔记">←</button><h2 id="category-title">分类</h2><button id="category-select-toggle" aria-label="选择分类" title="选择分类"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13"/></svg></button></header>
@@ -63,8 +71,9 @@
     </section>
     <section id="history" class="history-panel" hidden><header><button id="history-close" aria-label="返回编辑">←</button><h2>历史版本</h2></header><div id="history-list"></div></section>
     <section id="settings-panel" class="settings-panel" hidden>
-      <header><button id="settings-back" aria-label="返回笔记">←</button><h2>设置</h2></header>
-      <div class="settings-content">
+      <div class="settings-sheet">
+        <header><button id="settings-back" aria-label="关闭设置">×</button><h2>设置</h2></header>
+        <div class="settings-content">
         <div class="settings-group appearance-group"><h3>外观</h3><button id="language-select" class="setting-row preference-row" type="button" aria-haspopup="dialog"><span>语言</span><span class="preference-current"><span id="language-value"></span><span class="preference-chevron" aria-hidden="true">›</span></span></button><button id="theme-select" class="setting-row preference-row" type="button" aria-haspopup="dialog"><span>主题</span><span class="preference-current"><span id="theme-value"></span><span class="preference-chevron" aria-hidden="true">›</span></span></button><label class="setting-row appearance-glass"><span>毛玻璃效果</span><input id="glass-toggle" type="checkbox" role="switch"></label></div>
         <div class="settings-group"><button id="open-archive" class="settings-link"><span>归档</span><span aria-hidden="true">›</span></button><button id="open-trash" class="settings-link"><span>回收站</span><span aria-hidden="true">›</span></button></div>
         <div class="settings-group"><h3>应用更新</h3><div class="setting-row"><span>当前版本</span><span id="current-version"></span></div><button id="check-update" class="settings-link"><span>检查更新</span><span aria-hidden="true">›</span></button><p id="update-status" class="update-status" role="status"></p><button id="open-update" class="primary" hidden>打开下载页</button></div>
@@ -78,8 +87,16 @@
           <p id="reset-result" role="status"></p>
           <p id="settings-error" class="error"></p>
         </div></details>
+        </div>
       </div>
     </section>
+    <dialog id="memo-dialog" class="entry-dialog memo-dialog" aria-labelledby="memo-edit-heading">
+      <form id="memo-form">
+        <h2 id="memo-edit-heading">编辑随笔</h2>
+        <textarea id="memo-edit-text" rows="6" placeholder="记录此刻的想法…" aria-label="随笔内容"></textarea>
+        <div class="dialog-actions"><button type="button" id="memo-edit-cancel">取消</button><button type="submit" class="primary">保存</button></div>
+      </form>
+    </dialog>
     <dialog id="reset-dialog" class="entry-dialog" aria-labelledby="reset-heading">
       <form id="reset-form">
         <h2 id="reset-heading">重置同步口令</h2>

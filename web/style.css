@@ -32,8 +32,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .nav, .folder-item { width: 100%; display: flex; align-items: center; gap: 12px; padding: 12px 16px; border: 0; border-radius: 11px; background: none; color: #666; text-align: left; font-size: 14px; }
 .folder-item-row { display: flex; align-items: center; }
 .folder-item-row .folder-item { flex: 1; min-width: 0; width: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-item-row .folder-item svg { flex: none; width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .folder-item-row .category-actions { flex: none; width: 34px; height: 34px; border: 0; border-radius: 9px; background: none; color: #888; font-size: 19px; }
 .folder-item-row .category-actions:hover { background: #f0f0f0; }
+.nav svg { flex: none; width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .nav:hover, .folder-item:hover { background: #f5f5f5; }
 .nav.active, .folder-item.active { background: #eee; color: #171717; font-weight: 600; }
 .folder-head { display: flex; justify-content: space-between; align-items: center; }
@@ -114,6 +116,24 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .batch-bar button:active { background: #f2f2f2; }
 .batch-bar svg { width: 23px; height: 23px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .todo-list { display: grid; gap: 14px; }
+.memo-view { display: grid; gap: 16px; }
+.memo-composer { padding: 18px 20px 14px; border-radius: 22px; background: #fff; }
+.memo-composer textarea { display: block; width: 100%; min-height: 82px; max-height: 240px; padding: 0; border: 0; outline: 0; resize: none; overflow-y: auto; background: none; color: #222; font: inherit; font-size: 16px; line-height: 1.7; }
+.memo-composer textarea::placeholder { color: #aaa; }
+.memo-composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; }
+.memo-hint { color: #aaa; font-size: 12px; }
+.memo-composer .primary { padding: 10px 20px; }
+.memo-composer .primary:disabled { opacity: .35; cursor: default; }
+.memo-list { display: grid; gap: 14px; }
+.memo-card { padding: 19px 22px; border-radius: 20px; background: #fff; }
+.memo-card.pinned { box-shadow: inset 3px 0 0 #f4b400; }
+.memo-card-body { color: #242424; font-size: 15px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+.memo-card footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 13px; color: #999; font-size: 12px; }
+.memo-actions { display: flex; align-items: center; gap: 4px; }
+.memo-actions button { padding: 5px 8px; border: 0; border-radius: 8px; background: none; color: #888; font-size: 12px; }
+.memo-actions button:hover { background: #f5f5f5; color: #444; }
+.memo-actions .memo-delete:hover { color: #b85c5c; background: #faeeee; }
+.memo-dialog textarea { min-height: 140px; resize: vertical; line-height: 1.65; }
 .todo-completed-section { display: grid; gap: 14px; }
 .todo-completed-section:empty { display: none; }
 .todo-completed-toggle { display: flex; align-items: center; gap: 6px; justify-self: start; padding: 10px 3px; border: 0; background: none; color: #999; font-size: 14px; text-align: left; }
@@ -235,11 +255,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 #history-list h3 { margin: 10px 0 5px; font-size: 17px; }
 #history-list p { margin: 0 0 14px; overflow: hidden; color: #777; font-size: 14px; white-space: nowrap; text-overflow: ellipsis; }
 #history-list article button { padding: 7px 0; border: 0; background: none; color: #555; font-size: 13px; }
-.settings-panel { position: fixed; inset: 0 0 0 auto; z-index: 9; width: min(480px, 100%); overflow: auto; border-left: 1px solid #e8e8e8; background: #f7f7f7; }
-.settings-panel header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 16px; height: 72px; padding: 0 26px; background: #f7f7f7; }
-.settings-panel header button { border: 0; background: none; color: #222; font-size: 26px; }
+.settings-panel { position: fixed; inset: 0; z-index: 9; display: flex; align-items: center; justify-content: center; padding: 24px; overflow: hidden; background: #15181c66; backdrop-filter: blur(5px); }
+.settings-sheet { display: flex; flex-direction: column; width: min(480px, 100%); max-height: min(86dvh, 780px); overflow: hidden; border: 1px solid #e8e8e8; border-radius: 24px; background: #f7f7f7; box-shadow: 0 24px 80px #0003; }
+.settings-panel header { flex: none; display: flex; align-items: center; gap: 16px; height: 68px; padding: 0 24px; border-bottom: 1px solid #ececec; background: #f7f7f7; }
+.settings-panel header button { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; background: none; color: #222; font-size: 26px; line-height: 1; }
 .settings-panel h2 { margin: 0; font-size: 21px; }
-.settings-content { display: grid; gap: 20px; padding: 20px 26px 50px; }
+.settings-content { flex: 1; min-height: 0; display: grid; align-content: start; gap: 20px; padding: 20px 26px 34px; overflow-y: auto; overscroll-behavior: contain; }
 .settings-group { padding: 22px; border-radius: 19px; background: #fff; }
 .settings-group h3 { margin: 0 0 18px; font-size: 16px; }
 .settings-link { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 3px 0; border: 0; background: none; color: #333; text-align: left; font-size: 15px; }
@@ -419,8 +440,8 @@ body.glass { background: #e9eef3; }
 body.glass .main { background: radial-gradient(circle at 20% 20%, #e3edf9 0, transparent 38%), radial-gradient(circle at 85% 70%, #f6e7dd 0, transparent 42%), #edf0f3; }
 body.glass .topbar { border-bottom: 0; background: linear-gradient(180deg, #e5eff9a3, #e5eff900); box-shadow: none; backdrop-filter: blur(28px) saturate(170%); -webkit-backdrop-filter: blur(28px) saturate(170%); }
 body.glass .tabbar { background: #ffffff8f; backdrop-filter: blur(20px) saturate(145%); -webkit-backdrop-filter: blur(20px) saturate(145%); }
-body.glass .note-card, body.glass .todo-card, body.glass .search, body.glass .toolbar > button { border: 1px solid #ffffff99; background: #ffffffa8; backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); }
-body.glass .settings-panel { background: radial-gradient(circle at 20% 12%, #e2edfa, transparent 42%), #edf0f3; }
+body.glass .note-card, body.glass .todo-card, body.glass .memo-composer, body.glass .memo-card, body.glass .search, body.glass .toolbar > button { border: 1px solid #ffffff99; background: #ffffffa8; backdrop-filter: blur(18px) saturate(150%); -webkit-backdrop-filter: blur(18px) saturate(150%); }
+body.glass .settings-sheet { background: radial-gradient(circle at 20% 12%, #e2edfa, transparent 42%), #edf0f3; }
 body.glass .settings-panel header { border-bottom: 0; background: linear-gradient(180deg, #e5eff9a3, #e5eff900); backdrop-filter: blur(24px) saturate(160%); -webkit-backdrop-filter: blur(24px) saturate(160%); }
 body.glass .settings-group { border: 1px solid #ffffffb0; background: #ffffffa1; backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); }
 body.glass .editor { background: radial-gradient(circle at 12% 9%, #e9f1fa 0, transparent 36%), radial-gradient(circle at 88% 82%, #f9f2ec 0, transparent 45%), #f8fafb; }
@@ -450,7 +471,9 @@ body.glass .note-card[data-background="sky"] { background: #e8f2fbce; }
 body.glass .note-card[data-background="lavender"] { background: #f0ebf9ce; }
 .background-strip button[data-background="paper"] { background: #fff; }
 .background-strip button::after { content: ''; display: block; width: 38px; height: 2px; margin: 22px auto 0; background: #aaa7; box-shadow: 0 11px #aaa5, 0 22px #aaa3; }
-.settings-panel:not([hidden]), .entry-dialog[open], .attachment-actions:not([hidden]), .background-strip:not([hidden]) { animation: surge-appear .18s ease-out; }
+.settings-panel:not([hidden]) { animation: surge-fade .18s ease-out; }
+.settings-panel:not([hidden]) .settings-sheet, .entry-dialog[open], .attachment-actions:not([hidden]), .background-strip:not([hidden]) { animation: surge-appear .18s ease-out; }
+@keyframes surge-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes surge-appear { from { opacity: .65; transform: translateY(7px); } to { opacity: 1; transform: translateY(0); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
 
@@ -478,6 +501,13 @@ body.glass .note-card[data-background="lavender"] { background: #f0ebf9ce; }
   .note-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
   .note-grid.list { grid-template-columns: 1fr; }
   .note-card { min-height: 146px; padding: 19px 20px 16px; border-radius: 21px; }
+  .memo-view { gap: 13px; }
+  .memo-composer { padding: 16px 17px 12px; border-radius: 19px; }
+  .memo-composer textarea { font-size: 16px; min-height: 76px; }
+  .memo-hint { display: none; }
+  .memo-composer-footer { justify-content: flex-end; }
+  .memo-card { padding: 17px 18px; border-radius: 19px; }
+  .memo-card-body { font-size: 15px; }
   .note-grid.list .note-card { min-height: 116px; }
   .note-card h3 { font-size: 18px; }
   .note-card p { -webkit-line-clamp: 4; font-size: 15px; }
@@ -486,7 +516,7 @@ body.glass .note-card[data-background="lavender"] { background: #f0ebf9ce; }
   .note-grid:not(.list) .note-card p { font-size: 13px; }
   .toolbar > button { width: 50px; height: 50px; border-radius: 50%; background: #fff; }
   #fab { position: fixed; z-index: 3; right: 24px; bottom: calc(88px + env(safe-area-inset-bottom)); display: grid; place-items: center; width: 57px; height: 57px; padding: 0 0 4px; border: 0; border-radius: 50%; background: #ffbd18; color: #fff; font-size: 37px; font-weight: 300; box-shadow: 0 5px 14px #00000012; }
-  .tabbar { position: fixed; z-index: 2; right: 0; bottom: 0; left: 0; display: flex; justify-content: center; gap: 70px; height: calc(68px + env(safe-area-inset-bottom)); padding: 8px 18px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid #e7e7e7; background: #ffffffed; }
+  .tabbar { position: fixed; z-index: 2; right: 0; bottom: 0; left: 0; display: flex; justify-content: center; gap: 42px; height: calc(68px + env(safe-area-inset-bottom)); padding: 8px 18px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid #e7e7e7; background: #ffffffed; }
   .tabbar button { display: grid; justify-items: center; align-content: center; gap: 3px; width: 62px; padding: 0; border: 0; background: none; color: #999; font-size: 11px; }
   .tabbar button.active { color: #272727; font-weight: 600; }
   .tabbar svg { width: 23px; height: 23px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -525,10 +555,11 @@ body.glass .note-card[data-background="lavender"] { background: #f0ebf9ce; }
   .todo-dialog { width: calc(100vw - 12px); }
   .todo-sheet { padding: 22px 20px calc(17px + env(safe-area-inset-bottom)); }
   #clear-trash { padding: 6px 0; font-size: 12px; }
-  .settings-panel { width: 100%; border: 0; }
-  .settings-panel header { height: 84px; padding: 20px 25px 0; }
-  html.native-app .settings-panel header { height: 108px; padding-top: 42px; }
-  .settings-content { padding: 17px 19px 40px; }
+  .settings-panel { padding: 12px; }
+  .settings-sheet { width: 100%; max-height: calc(100dvh - 24px); border-radius: 22px; }
+  .settings-panel header { height: 64px; padding: 0 20px; }
+  html.native-app .settings-panel { padding-top: 46px; }
+  .settings-content { padding: 17px 19px 28px; }
 }
 
 /* Appearance preferences */
@@ -537,7 +568,8 @@ html[data-theme="dark"] { color-scheme: dark; background: #17191c; color: #efeff
 html[data-theme="dark"] body, html[data-theme="dark"] body.glass { background: #17191c; color: #efeff0; }
 html[data-theme="dark"] .main, html[data-theme="dark"] body.glass .main { background: #17191c; }
 html[data-theme="dark"] body.glass .main { background: radial-gradient(circle at 20% 20%, #253345 0, transparent 40%), radial-gradient(circle at 85% 70%, #392f2d 0, transparent 42%), #1a1d21; }
-html[data-theme="dark"] .sidebar, html[data-theme="dark"] .topbar, html[data-theme="dark"] body.glass .topbar, html[data-theme="dark"] .tabbar, html[data-theme="dark"] body.glass .tabbar, html[data-theme="dark"] .category-panel, html[data-theme="dark"] .category-panel footer, html[data-theme="dark"] .settings-panel, html[data-theme="dark"] body.glass .settings-panel, html[data-theme="dark"] .settings-panel header, html[data-theme="dark"] body.glass .settings-panel header, html[data-theme="dark"] .history-panel, html[data-theme="dark"] .setup-screen { background: #1d2024; color: #ededed; border-color: #35383d; }
+html[data-theme="dark"] .sidebar, html[data-theme="dark"] .topbar, html[data-theme="dark"] body.glass .topbar, html[data-theme="dark"] .tabbar, html[data-theme="dark"] body.glass .tabbar, html[data-theme="dark"] .category-panel, html[data-theme="dark"] .category-panel footer, html[data-theme="dark"] .settings-sheet, html[data-theme="dark"] body.glass .settings-sheet, html[data-theme="dark"] .settings-panel header, html[data-theme="dark"] body.glass .settings-panel header, html[data-theme="dark"] .history-panel, html[data-theme="dark"] .setup-screen { background: #1d2024; color: #ededed; border-color: #35383d; }
+html[data-theme="dark"] .settings-panel { background: #0b0d10a6; }
 html[data-theme="dark"] .note-card, html[data-theme="dark"] body.glass .note-card, html[data-theme="dark"] .todo-card, html[data-theme="dark"] body.glass .todo-card, html[data-theme="dark"] .search, html[data-theme="dark"] body.glass .search, html[data-theme="dark"] .toolbar > button, html[data-theme="dark"] body.glass .toolbar > button, html[data-theme="dark"] .category-list-item, html[data-theme="dark"] .category-create, html[data-theme="dark"] .settings-group, html[data-theme="dark"] body.glass .settings-group, html[data-theme="dark"] .setup-card, html[data-theme="dark"] .entry-dialog, html[data-theme="dark"] body.glass .entry-dialog, html[data-theme="dark"] .todo-sheet, html[data-theme="dark"] .reminder-sheet, html[data-theme="dark"] .more-menu, html[data-theme="dark"] .mindmap-more-menu, html[data-theme="dark"] .batch-bar, html[data-theme="dark"] .attachment-actions, html[data-theme="dark"] .background-strip { background: #2a2e33; color: #ededed; border-color: #42464d; }
 html[data-theme="dark"] .editor, html[data-theme="dark"] .editor[data-background], html[data-theme="dark"] body.glass .editor[data-background] { background: #202328; color: #eee; }
 html[data-theme="dark"] .note-card[data-background="warm"], html[data-theme="dark"] body.glass .note-card[data-background="warm"], html[data-theme="dark"] .editor[data-background="warm"], html[data-theme="dark"] body.glass .editor[data-background="warm"] { background: #393429; }
@@ -554,6 +586,11 @@ html[data-theme="dark"] .category-strip button, html[data-theme="dark"] .setting
 html[data-theme="dark"] .note-card p, html[data-theme="dark"] #note-body blockquote, html[data-theme="dark"] .nav, html[data-theme="dark"] .folder-item { color: #b9bdc3; }
 html[data-theme="dark"] .primary { background: #f2b91e; color: #211b0e; }
 html[data-theme="dark"] .mindmap-dialog { background: #202328; color: #eee; }
+html[data-theme="dark"] .memo-composer, html[data-theme="dark"] .memo-card, html[data-theme="dark"] body.glass .memo-composer, html[data-theme="dark"] body.glass .memo-card { background: #2a2e33; color: #ededed; border-color: #42464d; }
+html[data-theme="dark"] .memo-card-body, html[data-theme="dark"] .memo-composer textarea, html[data-theme="dark"] .memo-dialog textarea { color: #ededed; }
+html[data-theme="dark"] .memo-actions button { color: #b9bdc3; }
+html[data-theme="dark"] .memo-actions button:hover { background: #393e45; color: #f1f1f1; }
+html[data-theme="dark"] .memo-actions .memo-delete:hover { background: #4a2c2c; color: #f0b0b0; }
 
 /* Appearance controls and the shared preference picker. */
 .appearance-group h3 { margin-bottom: 10px; }

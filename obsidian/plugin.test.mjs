@@ -39,7 +39,7 @@ function fixture() {
       loadData(){ return structuredClone(f.data); }
       saveData(data){ f.data=structuredClone(data); }
       addSettingTab(){}
-      addCommand(){}
+      addCommand(command){ f.commands?.set(command.id,command); }
       addRibbonIcon(icon,label,onClick){ f.click=onClick; return element; }
       addStatusBarItem(){ return element; }
       registerDomEvent(){}
@@ -188,7 +188,7 @@ function bidirectionalFixture() {
   const secrets = new Map();
   const f = {
     data:{ server:'https://example.test', token:'test', actor:crypto.randomUUID() },
-    notices:[], posts:[], requests:[], created:[], modals:0, ops:[], blobs:new Map(),
+    notices:[], posts:[], requests:[], created:[], modals:0, ops:[], blobs:new Map(), commands:new Map(), adapterFiles:new Map(),
     storage:{ getSecret:id=>secrets.get(id)||null, setSecret:(id,value)=>secrets.set(id,value) },
     write(path,content,extension='md'){
       const file=Object.create(f.TFile.prototype);
@@ -238,7 +238,7 @@ function bidirectionalFixture() {
       loadData(){ return structuredClone(f.data); }
       saveData(data){ f.data=structuredClone(data); }
       addSettingTab(){}
-      addCommand(){}
+      addCommand(command){ f.commands?.set(command.id,command); }
       addRibbonIcon(icon,label,onClick){ f.click=onClick; return element; }
       addStatusBarItem(){ return element; }
       registerDomEvent(){}
@@ -262,6 +262,7 @@ function bidirectionalFixture() {
       workspace:{ onLayoutReady(fn){ f.ready=fn; } },
       fileManager:{ renameFile:async(file,to)=>{ const entry=vaultFiles.get(file.path); vaultFiles.delete(file.path); file.path=to; entry.file=file; vaultFiles.set(to,entry); } },
       vault:{
+        adapter:{ read:async path=>{ if(!f.adapterFiles.has(path)) throw new Error('not found'); return f.adapterFiles.get(path); } },
         getFiles:()=>[...vaultFiles.values()].map(entry=>entry.file),
         getAbstractFileByPath:path=>fileOf(path)||folderOf(path),
         create:async(path,content)=>{ assert.ok(!vaultFiles.has(path)); f.created.push(path); const file=Object.create(api.TFile.prototype); file.path=path; file.extension=path.split('.').pop(); vaultFiles.set(path,{ file, content, binary:null }); return file; },
@@ -448,4 +449,51 @@ test('archived notes move into the 归档 folder and the plugin command toggles 
   assert.equal(material.notes.get(noteId).archived,true);
   assert.ok(f.content(archivedPath));
   assert.equal(f.content('Surge/归档笔记.md'),undefined);
+});
+
+
+test('memos are excluded from note sync and manually imported incrementally into Thino', async () => {
+  const f=bidirectionalFixture();
+  const key=await deriveKey(phrase,salt);
+  const actor=crypto.randomUUID();
+  const firstId=crypto.randomUUID();
+  const firstTs=new Date(2026,3,11,9,8,7).getTime();
+  f.ops.push(
+    await makeOp(key,actor,1,firstId,'kind','memo'),
+    await makeOp(key,actor,2,firstId,'body','第一条随笔'),
+    await makeOp(key,actor,3,firstId,'updatedAt',firstTs)
+  );
+  f.adapterFiles.set('.obsidian/plugins/obsidian-memos/data.json',JSON.stringify({
+    MemoSaveLocation:'JOURNAL', DefaultTimePrefix:'HH:mm:ss',
+    JournalSettings:{ granularity:'year', headingDateFormat:'YYYY-MM-DD dddd', yearly:{ folder:'inbox/Thino', format:'YYYY' } }
+  }));
+  const thinoPath='inbox/Thino/2026.md';
+  f.write(thinoPath,'---\ncreated: 2026-01-01T00:00\nupdated: 2026-12-31T23:59\n---\n## 2026-04-11 星期六\n\n- 08:00:00 旧随手记');
+  await f.load();
+  await f.plugin.unlock(phrase,true);
+  assert.equal(f.created.includes('Surge/第一条随笔.md'),false);
+  assert.ok(f.commands.has('import-memos-thino'));
+  await f.plugin.importMemosToThino();
+  assert.match(f.content(thinoPath),/## 2026-04-11 星期六\n\n- 08:00:00 旧随手记\n- 09:08:07 第一条随笔/);
+  assert.deepEqual([...f.plugin.state.thinoImported],[firstId]);
+  assert.match(f.notices.at(-1),/已增量导入 1 条/);
+
+  // A second manual import skips already imported memos.
+  await f.plugin.importMemosToThino();
+  assert.match(f.notices.at(-1),/没有新的 Surge 随笔/);
+  assert.equal((f.content(thinoPath).match(/第一条随笔/g)||[]).length,1);
+
+  // New memos are appended without changing earlier imported ones.
+  const secondId=crypto.randomUUID();
+  const secondTs=new Date(2026,3,12,10,11,12).getTime();
+  f.ops.push(
+    await makeOp(key,actor,4,secondId,'kind','memo'),
+    await makeOp(key,actor,5,secondId,'body','第二条随笔\n带换行'),
+    await makeOp(key,actor,6,secondId,'updatedAt',secondTs)
+  );
+  await f.plugin.importMemosToThino();
+  assert.match(f.content(thinoPath),/第一条随笔/);
+  assert.match(f.content(thinoPath),/第一条随笔\n\n## 2026-04-12 星期日\n\n- 10:11:12\n\t第二条随笔\n\t带换行/);
+  assert.deepEqual([...f.plugin.state.thinoImported],[firstId,secondId]);
+  assert.match(f.notices.at(-1),/已增量导入 1 条/);
 });

@@ -22,6 +22,7 @@ let attachmentWriteQueue = Promise.resolve();
 let attachmentTarget = null, attachmentPayload = null;
 let selectMode = false, selectedNotes = new Set(), moveTargets = [];
 let editingTodoId = null, todoExpanded = new Set(), completedTodosOpen = true;
+let editingMemoId = null;
 let draftUntouched = false;
 let todoReminderRule = 'none', todoReminderLunar = false, reminderSelectedDate = null, reminderMonth = null;
 let notificationSyncTimer = null, notificationSync = Promise.resolve();
@@ -98,6 +99,9 @@ function niceDate(ms) {
 function editDate(ms, length) {
   return `${ms ? new Intl.DateTimeFormat(locale(), { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(ms) : '刚刚'}　|　${length} 字`;
 }
+function memoDate(ms) {
+  return ms ? new Intl.DateTimeFormat(locale(), { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(ms) : '刚刚';
+}
 function viewName() {
   return view === 'all' ? '笔记' : view === 'pinned' ? '置顶' : view === 'trash' ? '回收站' : view === 'archived' ? '归档' : view === '__uncategorized__' ? '未分类' : view;
 }
@@ -111,12 +115,17 @@ function activeNotes() {
       if (n.deleted || n.archived) return false;
       return view === 'all' || (view === 'pinned' ? n.pinned : view === '__uncategorized__' ? !n.folder : n.folder === view);
     })
-    .filter(n => view === 'trash' || (tab === 'todos' ? noteKind(n) === 'todo' : noteKind(n) !== 'todo'))
+    .filter(n => {
+      if (view === 'trash') return true;
+      if (tab === 'todos') return noteKind(n) === 'todo';
+      if (tab === 'memos') return noteKind(n) === 'memo';
+      return noteKind(n) !== 'todo' && noteKind(n) !== 'memo';
+    })
     .filter(n => (n.title + '\n' + n.body).toLowerCase().includes(query))
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
 }
 const legacyTodo = note => !note.stamps?.kind && /^- \[[ xX]\] [^\n]+$/.test(note.body) && note.title === note.body.slice(6);
-const noteKind = note => ['todo', 'mindmap'].includes(note.kind) ? note.kind : (legacyTodo(note) ? 'todo' : 'note');
+const noteKind = note => ['todo', 'mindmap', 'memo'].includes(note.kind) ? note.kind : (legacyTodo(note) ? 'todo' : 'note');
 function todoItems(note) {
   return (note.body || '').split('\n').map(line => /^- \[([ xX])\] (.*)$/.exec(line)).filter(Boolean).map(match => ({ done: match[1].toLowerCase() === 'x', text: match[2] }));
 }
@@ -140,7 +149,7 @@ function allFolders() {
   return [...new Set([
     ...folderCatalog,
     ...[...notes.values()].filter(note => !note.deleted && !note.purged && !note.archived && isFolderRecord(note) && note.title).map(note => note.title),
-    ...[...notes.values()].filter(note => !note.deleted && !note.purged && !note.archived && !isFolderRecord(note) && note.folder).map(note => note.folder)
+    ...[...notes.values()].filter(note => !note.deleted && !note.purged && !note.archived && !isFolderRecord(note) && noteKind(note) !== 'memo' && note.folder).map(note => note.folder)
   ])].sort((a, b) => Number(categoryPinned(b)) - Number(categoryPinned(a)) || a.localeCompare(b, 'zh-CN'));
 }
 function updateFolderSelect() {
@@ -176,7 +185,7 @@ function openNoteFolderDialog() {
   dialog.showModal();
 }
 function renderCategoryPanel(folders) {
-  const active = [...notes.values()].filter(note => note.id !== draftId && !note.deleted && !note.purged && !note.archived && !isFolderRecord(note));
+  const active = [...notes.values()].filter(note => note.id !== draftId && !note.deleted && !note.purged && !note.archived && !isFolderRecord(note) && noteKind(note) !== 'memo');
   const entries = [
     { value: 'all', label: '全部', count: active.length },
     ...folders.map(folder => ({ value: folder, label: folder, count: active.filter(note => note.folder === folder).length })),
@@ -221,6 +230,37 @@ function renderCategoryPanel(folders) {
   $('category-edit').disabled = selectedCategories.size !== 1;
   $('category-pin-label').textContent = selectedCategories.size && [...selectedCategories].every(categoryPinned) ? '取消置顶' : '置顶';
 }
+function renderMemoCard(note) {
+  const card = document.createElement('article');
+  card.className = 'memo-card' + (note.pinned ? ' pinned' : '');
+  card.dataset.noteId = note.id;
+  const body = document.createElement('div');
+  body.className = 'memo-card-body';
+  body.textContent = note.body || '';
+  const footer = document.createElement('footer');
+  const time = document.createElement('time');
+  time.dateTime = new Date(note.updatedAt || Date.now()).toISOString();
+  time.textContent = memoDate(note.updatedAt);
+  const actions = document.createElement('div');
+  actions.className = 'memo-actions';
+  const pin = document.createElement('button');
+  pin.type = 'button';
+  pin.textContent = t(note.pinned ? '取消置顶' : '置顶');
+  pin.onclick = () => changeNote(note.id, 'pinned', !note.pinned);
+  const edit = document.createElement('button');
+  edit.type = 'button';
+  edit.textContent = t('编辑');
+  edit.onclick = () => openMemoEditor(note.id);
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'memo-delete';
+  remove.textContent = t('删除');
+  remove.onclick = () => { if (confirm(t('删除这条随笔？'))) changeNote(note.id, 'deleted', true); };
+  actions.append(pin, edit, remove);
+  footer.append(time, actions);
+  card.append(body, footer);
+  return card;
+}
 function render() {
   const folders = allFolders();
   const categoryRow = (folder, mobile = false) => {
@@ -228,7 +268,13 @@ function render() {
     row.className = mobile ? 'mobile-category-row' : 'folder-item-row';
     const button = document.createElement('button');
     button.className = (mobile ? 'mobile-category-item' : 'folder-item') + (view === folder ? ' active' : '');
-    button.textContent = mobile ? folder : '▱  ' + folder;
+    const label = document.createElement('span');
+    label.textContent = folder;
+    if (mobile) button.textContent = folder;
+    else {
+      button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1.5M3 9.5h18v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+      button.append(label);
+    }
     button.onclick = () => setView(folder);
     const actions = document.createElement('button');
     actions.className = 'category-actions';
@@ -249,21 +295,24 @@ function render() {
     return button;
   }));
   const managementView = view === 'trash' || view === 'archived';
-  $('category-strip').hidden = managementView || tab === 'todos';
+  $('category-strip').hidden = managementView || tab !== 'notes';
   renderCategoryPanel(folders);
-  document.querySelectorAll('.nav').forEach(button => button.classList.toggle('active', button.dataset.view === view));
+  document.querySelectorAll('.nav').forEach(button => {
+    if (button.dataset.tab) return;
+    button.classList.toggle('active', tab === 'notes' && button.dataset.view === view);
+  });
   document.querySelectorAll('[data-tab]').forEach(button => button.classList.toggle('active', button.dataset.tab === tab));
-  const name = tab === 'todos' ? '待办' : viewName();
+  const name = tab === 'todos' ? '待办' : tab === 'memos' ? '随笔' : viewName();
   for (const id of ['view-title', 'breadcrumbs']) {
     $(id).toggleAttribute('data-user-content', tab === 'notes' && !['all', 'pinned', 'trash', 'archived', '__uncategorized__'].includes(view));
     $(id).textContent = name;
   }
   $('trash-back').hidden = !managementView;
-  $('mobile-folders').hidden = tab === 'todos';
-  $('search').placeholder = tab === 'todos' ? '搜索待办' : '搜索笔记';
-  $('new-note').hidden = managementView;
+  $('mobile-folders').hidden = tab !== 'notes';
+  $('search').placeholder = tab === 'todos' ? '搜索待办' : tab === 'memos' ? '搜索随笔' : '搜索笔记';
+  $('new-note').hidden = managementView || tab === 'memos';
   $('new-note').textContent = tab === 'todos' ? '新建待办' : '新建笔记';
-  $('fab').hidden = managementView;
+  $('fab').hidden = managementView || tab === 'memos';
   $('tabbar').hidden = managementView || selectMode;
   $('batch-bar').hidden = !selectMode;
   $('batch-count').textContent = `已选 ${selectedNotes.size} 项`;
@@ -279,18 +328,19 @@ function render() {
   if (selectMode) $('fab').hidden = true;
   $('notes').hidden = tab !== 'notes';
   $('todos').hidden = tab !== 'todos';
+  $('memos').hidden = tab !== 'memos';
   $('fab').setAttribute('aria-label', tab === 'todos' ? '新建待办' : '新建笔记');
   const list = activeNotes();
   $('clear-trash').hidden = view !== 'trash' || ![...notes.values()].some(note => note.deleted && !note.purged && !isFolderRecord(note));
-  $('count').textContent = list.length + (view === 'trash' ? ' 项内容' : view === 'archived' ? ' 条已归档' : tab === 'todos' ? ' 组待办' : ' 条笔记');
+  $('count').textContent = list.length + (view === 'trash' ? ' 项内容' : view === 'archived' ? ' 条已归档' : tab === 'todos' ? ' 组待办' : tab === 'memos' ? ' 条随笔' : ' 条笔记');
   $('empty').hidden = list.length > 0;
-  $('empty').textContent = tab === 'todos' ? '还没有待办' : view === 'archived' ? '还没有归档笔记' : '还没有笔记';
+  $('empty').textContent = tab === 'todos' ? '还没有待办' : tab === 'memos' ? '还没有随笔' : view === 'archived' ? '还没有归档笔记' : '还没有笔记';
   $('notes').classList.toggle('list', layout === 'list');
   $('layout-toggle').innerHTML = layout === 'list' ? gridIcon : listIcon;
   $('layout-toggle').title = layout === 'list' ? '切换为宫格' : '切换为列表';
   $('layout-toggle').setAttribute('aria-label', $('layout-toggle').title);
   $('layout-toggle').setAttribute('aria-pressed', String(layout === 'grid'));
-  $('layout-toggle').hidden = tab === 'todos';
+  $('layout-toggle').hidden = tab === 'todos' || tab === 'memos';
   $('sync-now').hidden = !server;
   $('notes').replaceChildren(...(tab === 'notes' ? list : []).map(note => {
     const button = document.createElement('button');
@@ -302,7 +352,7 @@ function render() {
     if (selectMode) button.setAttribute('aria-pressed', String(selectedNotes.has(note.id)));
     if (selectMode) { const circle = document.createElement('span'); circle.className = 'select-circle'; circle.setAttribute('aria-hidden', 'true'); button.append(circle); }
     const title = document.createElement('h3');
-    title.textContent = note.title || t(noteKind(note) === 'mindmap' ? '未命名思维笔记' : '未命名笔记');
+    title.textContent = note.title || t(noteKind(note) === 'memo' ? '无标题随笔' : noteKind(note) === 'mindmap' ? '未命名思维笔记' : '未命名笔记');
     const preview = document.createElement('p');
     preview.textContent = noteKind(note) === 'mindmap' ? (mindmapPreview(note.body) || t('思维笔记')) : previewBody(note.body) || t(note.body.includes('surge-blob:') ? '附件' : '空白笔记');
     const footer = document.createElement('footer');
@@ -311,7 +361,7 @@ function render() {
     const tag = document.createElement('span');
     tag.className = note.pinned ? 'pin' : '';
     if (note.pinned) { tag.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 3 8 0-1 6 3 3v2H6v-2l3-3-1-6Zm4 11v7"/></svg>'; tag.setAttribute('aria-label', '置顶'); }
-    else tag.textContent = noteKind(note) === 'mindmap' ? t('思维笔记') : noteKind(note) === 'todo' ? t('待办') : note.folder;
+    else tag.textContent = noteKind(note) === 'memo' ? t('随笔') : noteKind(note) === 'mindmap' ? t('思维笔记') : noteKind(note) === 'todo' ? t('待办') : note.folder;
     footer.append(date, tag);
     button.append(title, preview, footer);
     let hold, held = false, startX = 0, startY = 0;
@@ -352,7 +402,7 @@ function render() {
     });
     button.addEventListener('pointercancel', () => { swipeStart = null; });
     restore.onclick = () => changeNote(note.id, 'deleted', false);
-    remove.onclick = () => { if (confirm(`彻底删除“${note.title || '未命名笔记'}”？此操作无法撤销。`)) purgeNote(note.id); };
+    remove.onclick = () => { if (confirm(`彻底删除“${note.title || t(noteKind(note) === 'memo' ? '无标题随笔' : '未命名笔记')}”？此操作无法撤销。`)) purgeNote(note.id); };
     return wrapper;
   }));
   const renderTodoCard = note => {
@@ -423,7 +473,9 @@ function render() {
     if (completedTodosOpen) completedSection.append(...completedTodos.map(renderTodoCard));
   }
   $('todos').replaceChildren(...openTodos.map(renderTodoCard), completedSection);
+  $('memo-list').replaceChildren(...(tab === 'memos' ? list : []).map(renderMemoCard));
   updateFolderSelect(folders);
+  updateMemoSubmit();
 }
 function closeCategoryPanel() {
   $('category-panel').hidden = true;
@@ -524,7 +576,7 @@ function setView(next) {
   discardDraft();
   exitSelection();
   view = next;
-  if (next === 'trash' || next === 'archived') tab = 'notes';
+  tab = 'notes';
   current = null;
   $('editor').hidden = true;
   closeCategoryPanel();
@@ -534,7 +586,7 @@ function setTab(next) {
   discardDraft();
   exitSelection();
   tab = next;
-  if (next === 'todos') view = 'all';
+  if (next === 'todos' || next === 'memos') view = 'all';
   current = null;
   $('editor').hidden = true;
   closeCategoryPanel();
@@ -628,6 +680,34 @@ function convertDraftToMindmap() {
   $('editor').hidden = true;
   current = id;
   openMindmapEditor(null, null, id, true);
+}
+let memoSubmitReady = false;
+function updateMemoSubmit() {
+  const input = $('memo-input');
+  const button = $('memo-submit');
+  if (!input || !button) return;
+  button.disabled = !input.value.trim();
+}
+function openMemoEditor(id) {
+  const note = notes.get(id);
+  if (!note) return;
+  editingMemoId = id;
+  $('memo-edit-text').value = note.body || '';
+  $('memo-dialog').showModal();
+  $('memo-edit-text').focus();
+}
+async function submitMemo() {
+  const input = $('memo-input');
+  const body = input.value.trim();
+  if (!body) return;
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  input.value = '';
+  input.style.height = '';
+  updateMemoSubmit();
+  await save(id, 'kind', 'memo');
+  await save(id, 'body', body);
+  await save(id, 'updatedAt', now);
 }
 function createMindmap() {
   const id = crypto.randomUUID();
@@ -823,13 +903,14 @@ async function purgeNote(id) {
   notes.get(id).body = '';
   render();
 }
-function createForTab() { if (tab === 'todos') openTodoEditor(); else createNote(); }
+function createForTab() { if (tab === 'todos') openTodoEditor(); else if (tab === 'memos') $('memo-input').focus(); else createNote(); }
 function openEditor(id, sourceCard = null) {
   current = id;
   const note = notes.get(id);
   if (!note) return;
   if (noteKind(note) === 'todo') { openTodoEditor(id); return; }
   if (noteKind(note) === 'mindmap') { openMindmapEditor(null, null, id, true); return; }
+  if (noteKind(note) === 'memo') { openMemoEditor(id); return; }
   closeCategoryPanel();
   $('editor').hidden = false;
   $('editor').dataset.background = note.background || 'paper';
@@ -2667,6 +2748,7 @@ $('preference-close').onclick = () => $('preference-dialog').close();
 $('preference-dialog').onclick = event => { if (event.target === $('preference-dialog')) $('preference-dialog').close(); };
 $('glass-toggle').onchange = event => setGlass(event.target.checked);
 $('settings-back').onclick = closeSettings;
+$('settings-panel').onclick = event => { if (event.target === $('settings-panel')) closeSettings(); };
 $('open-archive').onclick = () => { closeSettings(); setView('archived'); };
 $('open-trash').onclick = () => { closeSettings(); setView('trash'); };
 let updateUrl = null;
@@ -2710,6 +2792,7 @@ window.surgeHandleBack = () => {
   if (!$('history').hidden) { $('history').hidden = true; return true; }
   if (!$('editor').hidden) { $('back').click(); return true; }
   if (selectMode) { exitSelection(); render(); return true; }
+  if (tab !== 'notes') { setTab('notes'); return true; }
   if (view === 'trash' || view === 'archived') { setView('all'); return true; }
   if (!$('category-panel').hidden) {
     if (categorySelectMode) { categorySelectMode = false; selectedCategories.clear(); renderCategoryPanel(allFolders()); }
@@ -2971,9 +3054,32 @@ $('folder-dialog').querySelector('form').onsubmit = event => {
   else saveFolder(event);
 };
 $('folder-cancel').onclick = () => $('folder-dialog').close();
+$('memo-input')?.addEventListener('input', event => {
+  event.target.style.height = 'auto';
+  event.target.style.height = Math.min(240, event.target.scrollHeight) + 'px';
+  updateMemoSubmit();
+});
+$('memo-input')?.addEventListener('keydown', event => {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); $('memo-submit').click(); }
+});
+$('memo-submit')?.addEventListener('click', submitMemo);
+$('memo-edit-cancel')?.addEventListener('click', () => $('memo-dialog').close());
+$('memo-dialog')?.addEventListener('click', event => { if (event.target === $('memo-dialog')) $('memo-dialog').close(); });
+$('memo-form')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  const id = editingMemoId;
+  const body = $('memo-edit-text').value.trim();
+  if (!id || !body) return;
+  $('memo-dialog').close();
+  editingMemoId = null;
+  if (notes.get(id)?.body !== body) await changeNote(id, 'body', body);
+});
+$('memo-dialog')?.addEventListener('close', () => { editingMemoId = null; });
+updateMemoSubmit();
 $('search').onfocus = closeCategoryPanel;
 $('search').oninput = event => { query = event.target.value.toLowerCase().trim(); render(); };
-document.querySelectorAll('.nav').forEach(button => button.onclick = () => setView(button.dataset.view));
+document.querySelectorAll('.nav').forEach(button => { if (!button.dataset.tab) button.onclick = () => setView(button.dataset.view); });
 document.querySelectorAll('[data-tab]').forEach(button => button.onclick = () => setTab(button.dataset.tab));
 $('add-folder').onclick = () => openFolderDialog();
 let composingTitle = false, composingBody = false;

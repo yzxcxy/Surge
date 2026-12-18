@@ -1,10 +1,10 @@
 {
-  "tag_name": "v1.8.5",
-  "html_url": "https://github.com/yzxcxy/Surge/releases/tag/v1.8.5",
+  "tag_name": "v1.8.6",
+  "html_url": "https://github.com/yzxcxy/Surge/releases/tag/v1.8.6",
   "assets": [
     {
-      "name": "surge-android-v1.8.5.apk",
-      "browser_download_url": "https://github.com/yzxcxy/Surge/releases/download/v1.8.5/surge-android-v1.8.5.apk"
+      "name": "surge-android-v1.8.6.apk",
+      "browser_download_url": "https://github.com/yzxcxy/Surge/releases/download/v1.8.6/surge-android-v1.8.6.apk"
     }
   ]
 }

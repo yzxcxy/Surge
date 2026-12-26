@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.9.0';
+export const APP_VERSION = '1.10.0';
 export const DEFAULT_REPOSITORY = 'yzxcxy/Surge';
 
 export function parseRepository(value) {

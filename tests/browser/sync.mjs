@@ -183,7 +183,125 @@ export async function testSync(page, peer, { base, token }) {
     await client.locator('#notes .note-card', { hasText:untouched }).waitFor();
     assert.equal(await client.locator('#notes .note-card').count(), 2);
   }
+  await checkPhotoArchive(page, peer);
   await checkLongRecord(page, peer);
+}
+
+// A category archive uses the existing encrypted log. A peer can browse it,
+// recover after a failed lazy blob download, and restore it for both clients.
+async function checkPhotoArchive(page, peer) {
+  const folder = '行程影像', title = '车窗外的山';
+  for (const client of [page, peer]) await client.click('.sidebar [data-view=all]');
+  await page.click('#add-folder');
+  await page.fill('#folder-name',folder);
+  await page.click('#folder-save');
+  await page.locator('#view-title',{hasText:folder}).waitFor();
+  await page.click('#new-note');
+  await page.fill('#note-title',title);
+  await page.keyboard.press('Enter');
+  await page.keyboard.insertText('隧道出口');
+  await checkPhotoUploadOrder(page,title);
+  const album = client => client.locator('.note-card',{hasText:'湖畔相册'});
+  await page.click('#new-note');
+  await page.fill('#note-title','湖畔相册');
+  await page.click('[data-insert=image]');
+  const chooser = page.waitForEvent('filechooser');
+  await page.click('#image-from-album');
+  await (await chooser).setFiles(['web/icon-192.png','web/icon-512.png']);
+  await page.click('#back');
+  await album(page).locator('.card-photo canvas').waitFor();
+  await page.locator('.folder-item-row',{hasText:folder}).locator('.category-actions').click();
+  await page.click('#folder-archive');
+  assert.equal(await page.textContent('#category-archive-count'),'2 条笔记');
+  await page.click('#category-archive-confirm');
+  await page.locator('#category-archive-dialog').waitFor({state:'hidden'});
+  await sync(page);
+  const downloads = [];
+  const track = request => {
+    if (new URL(request.url()).pathname.startsWith('/api/blobs/')) downloads.push(request.method());
+  };
+  peer.on('request',track);
+  await sync(peer);
+  assert.equal(await peer.locator('#folders',{hasText:folder}).count(),0);
+  assert.equal(await peer.locator('.note-card',{hasText:title}).count(),0);
+  await peer.click('.sidebar [data-view=archived]');
+  await peer.locator('.archive-open',{hasText:folder}).click();
+  const photos = client => client.waitForFunction(() =>
+    [...document.querySelectorAll('#note-body img')].map(node => node.naturalWidth).join() === '192,512');
+  await album(peer).locator('.card-photo svg').waitFor();
+  assert.equal(await album(peer).locator('p').textContent(),'2 张图片');
+  assert.deepEqual(downloads,[],'Browsing uncached covers must not download private photos');
+  await album(peer).click();
+  await photos(peer);
+  await peer.click('#back');
+  await album(peer).locator('.card-photo canvas').waitFor();
+  peer.off('request',track);
+  assert.deepEqual(downloads,['GET','GET']);
+  await peer.route('**/api/blobs/**', route => route.fulfill({ status:503, body:'Unavailable' }),{times:1});
+  await peer.locator('.note-card',{hasText:title}).click();
+  await peer.locator('#note-body button',{hasText:'重新加载'}).click();
+  await photos(peer);
+  await peer.click('#back');
+  await peer.click('.archive-restore');
+  await peer.click('#category-archive-confirm');
+  await peer.locator('#view-title',{hasText:folder}).waitFor();
+  await sync(peer);
+  await sync(page);
+  await page.locator('.folder-item',{hasText:folder}).click();
+  await page.locator('.note-card',{hasText:title}).click();
+  await photos(page);
+  assert.equal(await page.textContent('#note-body p:first-child'),'隧道出口');
+  await page.click('#back');
+  await page.locator('#editor').waitFor({state:'hidden'});
+}
+
+// Hold the first upload while adding another picture. Any client pulling
+// between exchanges must be able to fetch all blobs referenced by the body.
+async function checkPhotoUploadOrder(page,title) {
+  const photo = async size => {
+    await page.click('[data-insert=image]');
+    const picker = page.waitForEvent('filechooser');
+    await page.click('#image-from-album');
+    await (await picker).setFiles('web/icon-' + size + '.png');
+  };
+  const uploads = [];
+  const log = request => {
+    if (request.method() !== 'POST') return;
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith('/api/blobs/')) uploads.push(path.split('/').pop());
+    if (path === '/api/ops') uploads.push(...request.postDataJSON().ops.map(op => op.id));
+  };
+  page.on('request',log);
+  let release;
+  const barrier = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/blobs/**',async route => {
+    await barrier;
+    await route.continue();
+  },{times:1});
+  let lastBlob, lastBody;
+  try {
+    const first = page.waitForRequest('**/api/blobs/**');
+    await photo(192);
+    await first;
+    await photo(512);
+    await page.locator('#note-body figure').nth(1).waitFor();
+    lastBlob = await page.locator('#note-body figure').nth(1).getAttribute('data-blob-id');
+    await page.click('#back');
+    const card = page.locator('.note-card',{hasText:title});
+    await card.waitFor();
+    lastBody = await page.evaluate(async id => {
+      const {openDb,allOps} = await import('/db.mjs');
+      const db = await openDb();
+      try {
+        return (await allOps(db)).filter(op => op.noteId === id && op.field === 'body')
+          .sort((a,b) => b.clock - a.clock)[0].id;
+      } finally { db.close(); }
+    },await card.getAttribute('data-note-id'));
+  } finally { release(); }
+  await online(page);
+  page.off('request',log);
+  assert.ok(uploads.includes(lastBlob) && uploads.indexOf(lastBlob) < uploads.indexOf(lastBody),
+    'Second photo was referenced before it was uploaded');
 }
 
 // Oversized local edits should not stop other records from syncing. The

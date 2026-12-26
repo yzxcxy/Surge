@@ -12,7 +12,7 @@ async function reopen(page, title) {
   await card(page, title).click();
 }
 
-async function failWrite(page, store, at = 1) {
+export async function failWrite(page, store, at = 1) {
   await page.evaluate(([store, at]) => {
     const put = IDBObjectStore.prototype.put;
     let count = 0;

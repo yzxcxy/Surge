@@ -1,5 +1,5 @@
 const markerPattern = /^!?\[([^\]]*)\]\(surge-blob:([a-f0-9-]{36})\)$/;
-const inlinePattern = /(!?\[[^\]]*\]\(surge-blob:[a-f0-9-]{36}\)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|~~[^~\n]+~~|<u>[^<>\n]+<\/u>|`[^`\n]+`|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
+const inlinePattern = /!?\[[^\]\n]*\]\(surge-blob:[a-f0-9-]{36}\)|\[[^\]\n]+\]\(https?:\/\/[^)\n]+\)|`[^`\n]+`|<\/?u>|~~|\*+/g;
 const blockStart = line => /^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s|```|~~~|---\s*$)/.test(line) || /^\|/.test(line) || /^<(?:p|h[1-6]) align="(?:center|right)">/.test(line) || markerPattern.test(line.trim());
 
 function appendTextWithBreaks(parent, text) {
@@ -23,47 +23,74 @@ export function attachmentNode(marker) {
   return figure;
 }
 
+// Parse a small, explicit set of inline markers. The DOM is built from
+// text nodes and approved elements only. Keep incomplete pairs literal.
 function appendInline(parent, source) {
+  const stack = [];
+  const target = () => stack.at(-1)?.node || parent;
+  function open(mark, tag) {
+    if (stack.length >= 12) { target().append(mark); return; }
+    stack.push({ mark, node:document.createElement(tag) });
+  }
+  function close(mark) {
+    if (stack.at(-1)?.mark !== mark) return false;
+    const { node } = stack.pop();
+    target().append(node);
+    return true;
+  }
   let start = 0;
   for (const match of source.matchAll(inlinePattern)) {
-    appendTextWithBreaks(parent, source.slice(start, match.index));
+    appendTextWithBreaks(target(), source.slice(start, match.index));
     const token = match[0];
+    start = match.index + token.length;
     if (markerPattern.test(token)) {
-      parent.append(attachmentNode(token));
-    } else if (token.startsWith('**')) {
-      const strong = document.createElement('strong');
-      strong.textContent = token.slice(2, -2);
-      parent.append(strong);
-    } else if (token.startsWith('*')) {
-      const emphasis = document.createElement('em');
-      emphasis.textContent = token.slice(1, -1);
-      parent.append(emphasis);
-    } else if (token.startsWith('~~')) {
-      const strike = document.createElement('s');
-      strike.textContent = token.slice(2, -2);
-      parent.append(strike);
-    } else if (token.startsWith('<u>')) {
-      const underline = document.createElement('u');
-      underline.textContent = token.slice(3, -4);
-      parent.append(underline);
+      target().append(attachmentNode(token));
+    } else if (token[0] === '*') {
+      let size = token.length;
+      const canClose = match.index && !/\s/.test(source[match.index - 1]);
+      const canOpen = start < source.length && !/\s/.test(source[start]);
+      // A double marker inside *italic* can start a nested bold span.
+      while (size && canClose) {
+        const top = stack.at(-1)?.mark;
+        if (top === '**' && size >= 2) { close(top); size -= 2; }
+        else if (top === '*' && (size !== 2 || !canOpen)) { close(top); size--; }
+        else break;
+      }
+      if (!size) continue;
+      if (!canOpen || size > 3) { target().append('*'.repeat(size)); continue; }
+      if (size === 3) {
+        const next = source.indexOf('*', start);
+        if (next >= 0 && source[next + 1] === '*') { open('*', 'em'); size--; }
+      }
+      if (size >= 2) open('**', 'strong');
+      if (size % 2) open('*', 'em');
+    } else if (token === '~~') {
+      if (!close(token)) open(token, 's');
+    } else if (token === '<u>') {
+      open(token, 'u');
+    } else if (token === '</u>') {
+      if (!close('<u>')) target().append(token);
     } else if (token.startsWith('`')) {
       const code = document.createElement('code');
       code.textContent = token.slice(1, -1);
-      parent.append(code);
+      target().append(code);
     } else {
       const link = /^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/.exec(token);
-      if (link) {
-        const anchor = document.createElement('a');
-        anchor.textContent = link[1];
-        anchor.href = link[2];
-        anchor.target = '_blank';
-        anchor.rel = 'noopener noreferrer';
-        parent.append(anchor);
-      } else appendTextWithBreaks(parent, token);
+      if (!link) { target().append(token); continue; }
+      const anchor = document.createElement('a');
+      appendInline(anchor, link[1]);
+      anchor.href = link[2];
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+      target().append(anchor);
     }
-    start = match.index + token.length;
   }
-  appendTextWithBreaks(parent, source.slice(start));
+  appendTextWithBreaks(target(), source.slice(start));
+  while (stack.length) {
+    const { mark, node } = stack.pop();
+    target().append(mark);
+    while (node.firstChild) target().append(node.firstChild);
+  }
 }
 
 export function renderInlineMarkdown(source, root) {
@@ -79,7 +106,7 @@ export function tableNode(rows = [['项目', '内容'], ['', '']]) {
   const header = document.createElement('tr');
   for (const value of rows[0] || []) {
     const cell = document.createElement('th');
-    appendInline(cell, value);
+    appendInline(cell, softLines(value));
     header.append(cell);
   }
   thead.append(header);
@@ -89,7 +116,7 @@ export function tableNode(rows = [['项目', '内容'], ['', '']]) {
     const tr = document.createElement('tr');
     for (let column = 0; column < columnCount; column++) {
       const cell = document.createElement('td');
-      appendInline(cell, (row[column] || '').replace(/<br\s*\/?>/gi, '\n'));
+      appendInline(cell, softLines(row[column] || ''));
       tr.append(cell);
     }
     tbody.append(tr);
@@ -174,22 +201,50 @@ function createListItem(value) {
   return li;
 }
 
+const softLines = text => text.replace(/<br\s*\/?>/gi, '\n');
+
+function alignedBlock(line) {
+  const match = /^<(p|h[1-6]) align="(center|right)">([\s\S]*)<\/\1>$/.exec(line);
+  if (!match) return null;
+  const node = document.createElement(match[1]);
+  node.dataset.align = match[2];
+  appendInline(node, softLines(match[3]));
+  return node;
+}
+
+function emptyParagraph() {
+  const p = document.createElement('p');
+  p.append(document.createElement('br'));
+  return p;
+}
+
 export function renderMarkdown(source, root) {
   root.replaceChildren();
   const lines = source.replace(/\r\n/g, '\n').split('\n');
   for (let i = 0; i < lines.length;) {
     const line = lines[i];
-    if (!line.trim()) { i++; continue; }
+    if (!line.trim()) {
+      const start = i;
+      while (i < lines.length && !lines[i].trim()) i++;
+      // A paragraph separator already accounts for one empty Markdown line.
+      if (i < lines.length) {
+        for (let n = 0; n < Math.floor((i - start) / 2); n++) root.append(emptyParagraph());
+      }
+      continue;
+    }
     if (markerPattern.test(line.trim())) { root.append(attachmentNode(line)); i++; continue; }
     if (/^\s*(?:---|\*\*\*|___)\s*$/.test(line)) { root.append(document.createElement('hr')); i++; continue; }
-    const aligned = /^<(p|h[1-6]) align="(center|right)">(.*)<\/\1>$/.exec(line);
-    if (aligned) {
-      const node = document.createElement(aligned[1]);
-      node.dataset.align = aligned[2];
-      appendInline(node, aligned[3]);
-      root.append(node);
-      i++;
-      continue;
+    const alignStart = /^<(p|h[1-6]) align="(?:center|right)">/.exec(line);
+    if (alignStart) {
+      // Earlier saves used literal newlines inside aligned paragraphs.
+      let end = i;
+      while (!lines[end].endsWith('</' + alignStart[1] + '>') && lines[end + 1]?.trim() && !blockStart(lines[end + 1])) end++;
+      const aligned = alignedBlock(lines.slice(i,end + 1).join('\n'));
+      if (aligned) {
+        root.append(aligned);
+        i = end + 1;
+        continue;
+      }
     }
     const fence = /^(\s*)(```|~~~)(.*)$/.exec(line);
     if (fence) {
@@ -220,7 +275,7 @@ export function renderMarkdown(source, root) {
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       const node = document.createElement('h' + heading[1].length);
-      appendInline(node, heading[2]);
+      appendInline(node, softLines(heading[2]));
       root.append(node);
       i++;
       continue;
@@ -235,6 +290,11 @@ export function renderMarkdown(source, root) {
         // Older saves could contain an indented empty line from a caret placeholder.
         // Keep the following item in the same list when that is the only separator.
         if (/^ {2,}$/.test(current) && matchListLine(lines[i + 1] || '')) { i++; continue; }
+        if (/^ {2,}$/.test(current) && /^ {2,}/.test(lines[i+1] || '') && stack.at(-1).lastItem) {
+          stack.at(-1).lastItem.append(document.createElement('br'));
+          i++;
+          continue;
+        }
         if (!current.trim()) break;
         const marker = matchListLine(current);
         if (!marker) {
@@ -282,8 +342,9 @@ export function renderMarkdown(source, root) {
           appendInline(quote.lastElementChild, value.slice(2));
           continue;
         }
-        const paragraph = document.createElement('p');
-        appendInline(paragraph, value);
+        const aligned = alignedBlock(value);
+        const paragraph = aligned?.tagName === 'P' ? aligned : document.createElement('p');
+        if (paragraph !== aligned) appendInline(paragraph, value);
         quote.append(paragraph);
       }
       root.append(quote);
@@ -297,27 +358,36 @@ export function renderMarkdown(source, root) {
     root.append(paragraph);
   }
   if (!root.childNodes.length || root.lastElementChild?.matches('.rich-attachment')) {
-    const paragraph = document.createElement('p');
-    paragraph.append(document.createElement('br'));
-    root.append(paragraph);
+    root.append(emptyParagraph());
   }
 }
 
-function inlineMarkdown(node) {
-  if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
+function inlineMarkdown(node, inCode = false) {
+  if (node.nodeType === Node.TEXT_NODE) {
+    const text = node.textContent || '';
+    return inCode === true ? text.split('\n').map(line => line ? '`' + line + '`' : '').join('\n') : text;
+  }
   if (node.nodeType !== Node.ELEMENT_NODE) return '';
   const tag = node.tagName.toLowerCase();
   if (tag === 'br') return '\n';
   if (node.dataset?.marker) return node.dataset.marker;
   if (tag === 'input' && node.type === 'checkbox') return '';
-  const value = [...node.childNodes].map(inlineMarkdown).join('');
+  let value = [...node.childNodes].map(child => inlineMarkdown(child, inCode === true || tag === 'code')).join('');
   // Editing a formatted line can leave an empty wrapper at the caret.
   if (!value && tag !== 'a') return '';
-  if (tag === 'b' || tag === 'strong') return '**' + value + '**';
-  if (tag === 'i' || tag === 'em') return '*' + value + '*';
-  if (tag === 'u') return '<u>' + value + '</u>';
-  if (tag === 's' || tag === 'strike' || tag === 'del') return '~~' + value + '~~';
-  if (tag === 'code') return '`' + value + '`';
+  // Keep spaces outside the delimiter, including the NBSP after a task box.
+  const wrap = (open, close = open) => value.split('\n').map(line => {
+    const core = line.trim();
+    if (!core) return line;
+    const offset = line.indexOf(core);
+    return line.slice(0,offset) + open + core + close + line.slice(offset + core.length);
+  }).join('\n');
+  // Chromium may express combinations as e.g. <strong style="font-style:italic">.
+  const {fontWeight, fontStyle, textDecorationLine} = node.style;
+  if (tag === 'b' || tag === 'strong' || fontWeight === 'bold' || Number(fontWeight) >= 600) value = wrap('**');
+  if (tag === 'i' || tag === 'em' || fontStyle === 'italic') value = wrap('*');
+  if (tag === 'u' || textDecorationLine.includes('underline')) value = wrap('<u>', '</u>');
+  if (['s','strike','del'].includes(tag) || textDecorationLine.includes('line-through')) value = wrap('~~');
   if (tag === 'a' && /^https?:\/\//.test(node.href)) return `[${value}](${node.href})`;
   return value;
 }
@@ -334,7 +404,7 @@ function serializeList(node, indent = '') {
     // A trailing BR is the browser's caret placeholder, not an extra line of text.
     // Two trailing BRs, however, represent an intentional final line break.
     if (children.at(-1)?.nodeName === 'BR' && children.at(-2)?.nodeName !== 'BR') children.pop();
-    const raw = children.map(inlineMarkdown).join('');
+    const raw = children.map(child => inlineMarkdown(child)).join('');
     const text = checkbox ? raw.replace(/^[\u00a0 ]/, '') : raw;
     const prefix = (ordered ? `${start + index}. ` : '- ') + (checkbox ? `[${checkbox.checked ? 'x' : ' '}] ` : '');
     index++;
@@ -346,13 +416,36 @@ function serializeList(node, indent = '') {
   return lines.join('\n');
 }
 
+function codeText(node) {
+  if (node.nodeType === Node.TEXT_NODE) return node.data;
+  if (node.nodeName === 'BR') return '\n';
+  return [...node.childNodes].map((child,index) =>
+    (index && child.matches?.('div,p') ? '\n' : '') + codeText(child)).join('');
+}
+
+// Pasted HTML can contain a mix of text, P and DIV siblings. Collect every
+// run in order instead of silently dropping everything except P elements.
+function childBlocks(node) {
+  const blocks = [];
+  let inline = '';
+  for (const child of node.childNodes) {
+    if (child.matches?.('p,div,h1,h2,h3,h4,h5,h6,blockquote,ol,ul,pre,table,figure')) {
+      if (inline) blocks.push(inline);
+      inline = '';
+      blocks.push(serializeBlock(child));
+    } else inline += inlineMarkdown(child);
+  }
+  if (inline) blocks.push(inline);
+  return blocks;
+}
+
 function serializeBlock(node) {
   if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
   if (node.nodeType !== Node.ELEMENT_NODE) return '';
   const tag = node.tagName.toLowerCase();
   if (node.dataset?.marker) return node.dataset.marker;
   if (tag === 'hr') return '---';
-  if (tag === 'pre') return `${node.dataset.fence || '```'}${node.dataset.info || ''}\n${node.textContent || ''}\n${node.dataset.fence || '```'}`;
+  if (tag === 'pre') return `${node.dataset.fence || '```'}${node.dataset.info || ''}\n${codeText(node)}\n${node.dataset.fence || '```'}`;
   if (tag === 'ul' || tag === 'ol') return serializeList(node);
   if (tag === 'table') {
     const rows = [...node.rows].map(row => [...row.cells].map(cell => inlineMarkdown(cell).replace(/\|/g, '\\|').replace(/\n+/g, '<br>')));
@@ -360,12 +453,86 @@ function serializeBlock(node) {
     const rowText = row => '| ' + row.join(' | ') + ' |';
     return [rowText(rows[0]), rowText(rows[0].map(() => '---')), ...rows.slice(1).map(rowText)].join('\n');
   }
-  if (node.dataset?.align && /^(?:p|h[1-6])$/.test(tag)) return `<${tag} align="${node.dataset.align}">${inlineMarkdown(node)}</${tag}>`;
-  if (/^h[1-6]$/.test(tag)) return '#'.repeat(Number(tag[1])) + ' ' + inlineMarkdown(node);
-  if (tag === 'blockquote') return [...node.children].filter(child => child.tagName === 'P').flatMap(child => inlineMarkdown(child).split('\n').map((line, index) => '> ' + (index ? '  ' : '') + line)).join('\n') || inlineMarkdown(node).split('\n').map(line => '> ' + line).join('\n');
-  return inlineMarkdown(node);
+  if (node.dataset?.align && /^(?:p|div|h[1-6])$/.test(tag)) {
+    const name = tag === 'div' ? 'p' : tag;
+    return '<' + name + ' align="' + node.dataset.align + '">' + inlineMarkdown(node).replace(/\n/g, '<br>') + '</' + name + '>';
+  }
+  if (/^h[1-6]$/.test(tag)) return '#'.repeat(Number(tag[1])) + ' ' + inlineMarkdown(node).replace(/\n/g, '<br>');
+  if (tag === 'blockquote') return childBlocks(node).flatMap(block =>
+    block.split('\n').map((line, index) => '> ' + (index ? '  ' : '') + line)).join('\n');
+  if (tag === 'div' && node.querySelector('p,div,ol,ul,blockquote,table,pre')) return childBlocks(node).join('\n\n');
+  const text = inlineMarkdown(node);
+  return /^\n*$/.test(text) ? '' : text;
 }
 
 export function serializeMarkdown(root) {
-  return [...root.childNodes].map(serializeBlock).filter(value => value !== '').join('\n\n').replace(/\n{3,}/g, '\n\n');
+  const blocks = [...root.childNodes].map(serializeBlock);
+  // Ignore trailing caret placeholders. Preserve interior empty paragraphs
+  // and the exact line breaks inside code fences.
+  while (blocks.at(-1) === '') blocks.pop();
+  return blocks.join('\n\n');
+}
+
+// Insert a group as one edit. Keep the right-hand text, including inline
+// formatting, available to type into. Never consume the following paragraph.
+export function insertMediaBlocks(root, range, nodes) {
+  range.collapse(false);
+  let block = range.startContainer;
+  while (block !== root && block.parentNode !== root) block = block.parentNode;
+  const editableLine = block !== root && block.matches?.('p,div,h1,h2,h3,h4,h5,h6');
+  if (editableLine) {
+    const split = document.createRange();
+    split.selectNodeContents(block);
+    split.setStart(range.startContainer, range.startOffset);
+    const tail = split.extractContents();
+    const hasContent = node => node.textContent.length || node.querySelector('figure, input, img, table, br + br, [data-editor-bookmark]');
+    const after = hasContent(tail) ? block.cloneNode(false) : emptyParagraph();
+    if (hasContent(tail)) after.append(tail);
+    if (hasContent(block)) block.after(...nodes, after);
+    else block.replaceWith(...nodes, after);
+    return after;
+  }
+  if (block === root || block.nodeType === Node.TEXT_NODE) {
+    // Select-all + typing may leave an unwrapped text node in contenteditable.
+    const fragment = document.createDocumentFragment();
+    const after = emptyParagraph();
+    fragment.append(...nodes, after);
+    range.insertNode(fragment);
+    if (after.nextSibling?.nodeType === Node.TEXT_NODE && after.nextSibling.length) {
+      after.replaceChildren(after.nextSibling);
+    }
+    return after;
+  }
+  // Tables, embedded media, code fences and quotes are indivisible blocks.
+  const after = emptyParagraph();
+  block.after(...nodes, after);
+  return after;
+}
+
+// extractContents() moves the right half of a paragraph to a new parent,
+// collapsing live Ranges in that half. Mark their endpoints only for the
+// duration of the synchronous edit, never in saved Markdown or undo history.
+export function bookmarkRange(range) {
+  function mark(end) {
+    const boundary = range.cloneRange();
+    boundary.collapse(!end);
+    const marker = document.createElement('span');
+    marker.dataset.editorBookmark = '';
+    boundary.insertNode(marker);
+    return marker;
+  }
+  const end = range.collapsed ? null : mark(true);
+  const start = mark(false);
+  return () => {
+    const result = document.createRange();
+    if (start.isConnected && (!end || end.isConnected)) {
+      result.setStartBefore(start);
+      result.setEndBefore(end || start);
+    }
+    const parents = new Set([start.parentElement, end?.parentElement]);
+    start.remove();
+    end?.remove();
+    for (const parent of parents) parent?.normalize();
+    return result;
+  };
 }

@@ -9,7 +9,7 @@ Surge 是开源的本地优先便签。项目包含 Web/PWA、Android（Capacito
 - 在“待办 → 周历”选一天，直接新建或从未安排的事项中多选。计划日用于排程，需要通知时另设提醒。打开已有待办可以开始 25 分钟专注。
 - 需要汇总近期记录时，直接在 Codex 中发起查询。用保存这份笔记的同一浏览器打开[本机只读页](http://localhost:8788/codex.html)，可检索、阅读和查看日程。日常笔记页没有 AI 入口。跨设备可选用[同步库连接器](docs/codex.md#可选的同步库连接器)。
 
-[图解与验证记录](docs/workflows.md) · [Codex 和可选本机 MCP 工具](docs/codex.md) · [功能与边界](docs/feature-status.md)
+[图解与验证记录](docs/workflows.md) · [插图、编辑与分类归档](docs/editor-archive.md) · [Codex 和可选本机 MCP 工具](docs/codex.md) · [功能与边界](docs/feature-status.md)
 
 ![Surge 笔记首页，包含随手记录、今日待办和待整理入口](docs/workflows/notes.png)
 

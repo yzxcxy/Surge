@@ -48,6 +48,17 @@ export async function readVault(db) {
   const [ops, ...values] = await Promise.all(requests.map(requestResult));
   return { ops, ...Object.fromEntries(names.map((name, i) => [name, values[i]])) };
 }
+// The body can reference a new photo while an earlier upload is in flight.
+// Take one local snapshot, then send its pending attachments before its ops.
+export async function readSyncBatch(db) {
+  const tx = db.transaction(['ops', 'blobs', 'meta']);
+  const meta = tx.objectStore('meta');
+  const [ops, blobs, salt, generation] = await Promise.all([
+    tx.objectStore('ops').getAll(), tx.objectStore('blobs').getAll(),
+    meta.get('salt'), meta.get('generation')
+  ].map(requestResult));
+  return { ops, pendingBlobs:blobs.filter(blob => blob.localPending), salt, generation };
+}
 export async function allOps(db) { return requestResult(db.transaction('ops').objectStore('ops').getAll()); }
 export async function getMeta(db, key) { return requestResult(db.transaction('meta').objectStore('meta').get(key)); }
 export async function putMeta(db, key, value) {
@@ -172,10 +183,21 @@ export async function putBlobs(db, blobs, options = {}) {
   if (has(options, 'salt')) before.salt = options.salt;
   if (has(options, 'generation')) before.meta = { generation: options.generation };
   const batch = blobs.map(blob => ({ ...blob }));
-  return guardedWrite(db, checkSalt ? ['blobs', 'meta'] : ['blobs'], before, tx => {
-    const store = tx.objectStore('blobs');
-    for (const blob of batch) store.put(blob);
-  });
+  const { signal } = options;
+  let cancel;
+  try {
+    await guardedWrite(db, checkSalt ? ['blobs', 'meta'] : ['blobs'], before, tx => {
+      if (signal) {
+        if (signal.aborted) return;
+        cancel = () => { try { tx.abort(); } catch { /* Already committed. */ } };
+        signal.addEventListener('abort',cancel,{once:true});
+      }
+      const store = tx.objectStore('blobs');
+      for (const blob of batch) store.put(blob);
+    });
+  } finally {
+    if (cancel) signal.removeEventListener('abort',cancel);
+  }
 }
 export async function replaceVault(db, ops, metas, blobs = null, expected = null) {
   const scope = ['ops', 'meta'];

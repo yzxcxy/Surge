@@ -1,8 +1,9 @@
 import { resetPassphrase } from './rekey.mjs';
 import { initializePreferences, locale, setLanguage, setTheme, t } from './preferences.mjs';
 import { bytesToUrl, decryptValue, deriveKey, downloadBlob, encryptValue, exchange, fetchInfo, historyForNote, emptyNote, materialize, planUploads, reencryptOps, uploadBlob, urlToBytes } from './core.mjs';
-import { allBlobs, allOps, getBlob, getMeta, openDb, putBlobs, readVault, commitOps, replaceVault } from './db.mjs';
-import { attachmentNode, tableNode, renderInlineMarkdown, renderMarkdown, serializeMarkdown, compactTablePreview } from './rich-editor.mjs';
+import { allBlobs, allOps, getBlob, readSyncBatch, openDb, putBlobs, readVault, commitOps, replaceVault } from './db.mjs';
+import { fileEntry, filePayload, transferEntries, initImageViewer, photoCovers } from './attachments.mjs';
+import { attachmentNode, bookmarkRange, insertMediaBlocks, tableNode, renderInlineMarkdown, renderMarkdown, serializeMarkdown, compactTablePreview } from './rich-editor.mjs';
 import { APP_VERSION, DEFAULT_REPOSITORY, compareVersions, latestRelease } from './updates.mjs';
 import { lunarDayLabel, reminderOccurrences, reminderNotificationId } from './todo-reminders.mjs';
 
@@ -10,6 +11,7 @@ import { noteKind, taskLines, suggestTask, withoutAttachments as editableBody, t
 import { prepareChanges, taskFields, indexLinks, reencryptLocalState } from './changes.mjs';
 
 import { chooseUnscheduled, chooseSource } from './chooser.mjs';
+import { folderRecords, newFolder, isFolderRecord, canFile, archivedCategories, planCategoryArchive, unarchiveUndo } from './categories.mjs';
 import { initEntries } from './entrypoints.mjs';
 import { mindmapLayout } from './mindmap-layout.mjs';
 import { createFocusTimer } from './focus.mjs';
@@ -19,6 +21,7 @@ import { renderLinks, renderMemos, renderPlans, renderEmpty, noMatches, sourceLa
 
 initIcons();
 const $ = id => document.getElementById(id);
+const viewImage = initImageViewer($, t);
 if (window.Capacitor?.isNativePlatform?.()) document.documentElement.classList.add('native-app');
 
 let resetting=false, sessionSalt, generation, revision;
@@ -27,6 +30,11 @@ const vaultGuard = () => ({ salt: sessionSalt, generation });
 const sameVault = snapshot => snapshot.salt === sessionSalt && snapshot.generation === generation;
 const staleWrite = () => Object.assign(new Error('内容已变化，请刷新后重试'), { code: 'STALE' });
 let db, key, server = null, token = null, actor, clock = 0, cursor = 0;
+const covers = photoCovers(async id => {
+  const currentKey = key;
+  const blob = await getBlob(db,id);
+  if (blob && currentKey === key) return decryptValue(currentKey,blob.ciphertext);
+});
 let notes = new Map(), current = null, draftId = null, view = 'all', tab = 'notes', query = '';
 let syncing = false, syncQueued = false, connecting = false, syncTimer, writeQueue = Promise.resolve();
 let memoDraft, draftConflict = false, postingMemo = false;
@@ -37,7 +45,7 @@ let lastDay = dayKey(), lastMinute = Math.floor(Date.now() / 60000);
 let folderDialogMode = 'create', renameFrom = '', folderAssignId = null;
 let categorySelectMode = false, selectedCategories = new Set();
 let attachmentUrls = [];
-let bodyRange = null;
+let bodyRange = null, pickerTarget = null;
 let editorHistory = [], editorHistoryIndex = -1, historyRestoring = false, historyMutationDepth = 0, historyKeyHandled = false;
 let attachmentWriteQueue = Promise.resolve();
 let attachmentTarget = null, attachmentPayload = null;
@@ -52,14 +60,16 @@ let nativeVisibleHeight = Infinity;
 let editorClosing = false;
 const retryEdits = new Map();
 const attachmentSaves = new Set();
+const pendingInsertions = new Set();
+let cancelledInsertion = null;
 const localIssues = new Set();
 let editorTransition = [];
 let layout = localStorage.getItem('surge-layout') === 'grid' ? 'grid' : 'list';
 const pageCards = createPager();
 const focusTimer = createFocusTimer({ getTask: id => notes.get(id), openTask: openTodoEditor });
 const vaultMarker = 'surge-vault-v1';
-const folderRecordBody = 'surge-internal-category-record-v1';
-const isFolderRecord = note => note.kind === 'note' && note.body === folderRecordBody;
+let archiveFolder = '', archiveGroups = new Map();
+const systemViews = new Set(['all', 'pinned', 'trash', 'archived', '__uncategorized__']);
 const syncConfigured = () => {
   const choice = localStorage.getItem('surge-sync-enabled');
   return choice === '1' || (choice === null && Boolean(localStorage.getItem('surge-server') && localStorage.getItem('surge-token')));
@@ -67,6 +77,8 @@ const syncConfigured = () => {
 const cleanOp = op => ({ id: op.id, noteId: op.noteId, field: op.field, clock: op.clock, actor: op.actor, ciphertext: op.ciphertext });
 const previewBody = value => editableBody(value)
   .replace(/<br\s*\/?>/gi, ' ')
+  .replace(/^<(p|h[1-6]) align="(?:center|right)">(.*)<\/\1>$/gm, '$2')
+  .replace(/<u>([^<>\n]+)<\/u>|~~([^~\n]+)~~|\*{3}([^*\n]+)\*{3}/g, (_, underlined, strike, both) => underlined || strike || both)
   .replace(/^#{1,6}\s+/gm, '')
   .replace(/^\s*[-*]\s+\[([ xX])\]\s*/gm, (_, checked) => checked.toLowerCase() === 'x' ? '☑ ' : '☐ ')
   .replace(/^\s*[-*]\s+/gm, '• ')
@@ -167,7 +179,8 @@ function matchesQuery(note) {
   return !query || (note.title + '\n' + note.body).toLowerCase().includes(query);
 }
 function activeNotes() {
-  return [...notes.values()]
+  const members = view === 'archived' && archiveGroups.get(archiveFolder)?.members;
+  return (members || [...notes.values()])
     .filter(n => n.id !== draftId)
     .filter(n => !isFolderRecord(n) && !n.purged)
     .filter(n => {
@@ -182,7 +195,7 @@ function activeNotes() {
       if (tab === 'memos') return noteKind(n) === 'memo';
       return noteKind(n) !== 'todo' && noteKind(n) !== 'memo';
     })
-    .filter(matchesQuery)
+    .filter(n => matchesQuery(n) || (view === 'archived' && n.folder?.toLowerCase().includes(query)))
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
 }
 const reminderRuleLabels = { none: '', daily: '每天', weekly: '每周', monthly: '每月', yearly: '每年' };
@@ -197,16 +210,16 @@ function todoReminderText(when, rule = 'none', lunar = false, completed = false,
   const repeat = reminderRuleLabels[rule] ? ' · ' + t(reminderRuleLabels[rule]) : '';
   return day + ' ' + time + (date.getTime() < Date.now() && !next && !completed ? ' ' + t('已过期') : '') + repeat + (lunar ? ' · ' + t('农历') : '');
 }
-const categoryRecords = name => [...notes.values()].filter(note => isFolderRecord(note) && !note.deleted && !note.purged && note.title === name);
+const categoryRecords = name => folderRecords(notes, name);
 const categoryPinned = name => categoryRecords(name).some(note => note.pinned);
 function allFolders() {
   const names = new Set(), pinned = new Set();
   for (const note of notes.values()) {
-    if (note.deleted || note.purged || note.archived) continue;
+    if (note.id === draftId || note.deleted || note.purged || note.archived) continue;
     if (isFolderRecord(note)) {
       if (note.title) names.add(note.title);
       if (note.pinned) pinned.add(note.title);
-    } else if (note.folder && noteKind(note) !== 'memo') names.add(note.folder);
+    } else if (note.folder && canFile(note)) names.add(note.folder);
   }
   return [...names].sort((a, b) => Number(pinned.has(b)) - Number(pinned.has(a)) || a.localeCompare(b, 'zh-CN'));
 }
@@ -246,7 +259,7 @@ function openNoteFolderDialog() {
 }
 function renderCategoryPanel(folders) {
   if ($('category-panel').hidden) return;
-  const active = [...notes.values()].filter(note => note.id !== draftId && !note.deleted && !note.purged && !note.archived && !isFolderRecord(note) && ['note', 'mindmap'].includes(noteKind(note)));
+  const active = [...notes.values()].filter(note => note.id !== draftId && !note.deleted && !note.purged && !note.archived && canFile(note));
   const counts = new Map();
   for (const note of active) counts.set(note.folder, (counts.get(note.folder) || 0) + 1);
   const entries = [
@@ -278,8 +291,17 @@ function renderCategoryPanel(folders) {
         renderCategoryPanel(folders);
       } else setView(entry.value);
     };
-    return button;
+    if (!custom || categorySelectMode) return button;
+    const row = el('div', 'category-mobile-row');
+    const actions = el('button', 'category-actions');
+    actions.append(icon('more'));
+    actions.setAttribute('aria-label', t(`操作“${entry.value}”分类`));
+    actions.onclick = () => openFolderManageDialog(entry.value);
+    row.append(button, actions);
+    return row;
   }));
+  $('category-archives').hidden = categorySelectMode || !archiveGroups.size;
+  $('category-archive').disabled = selectedCategories.size !== 1;
   $('category-title').textContent = categorySelectMode ? `已选择${selectedCategories.size}项` : '分类';
   $('category-back').replaceChildren(icon(categorySelectMode ? 'close' : 'back'));
   $('category-back').setAttribute('aria-label', categorySelectMode ? '取消选择' : '返回笔记');
@@ -290,7 +312,10 @@ function renderCategoryPanel(folders) {
   $('category-batch-bar').hidden = !categorySelectMode;
   $('category-pin').disabled = !selectedCategories.size;
   $('category-delete').disabled = !selectedCategories.size;
-  $('category-edit').disabled = selectedCategories.size !== 1;
+  const restoring = [...selectedCategories].some(name => archiveGroups.has(name));
+  $('category-archive').querySelector('span').textContent = restoring ? '恢复' : '归档';
+  $('category-delete').disabled ||= restoring;
+  $('category-edit').disabled = restoring || selectedCategories.size !== 1;
   $('category-pin-label').textContent = selectedCategories.size && [...selectedCategories].every(categoryPinned) ? '取消置顶' : '置顶';
 }
 function availableSource(id) {
@@ -368,7 +393,16 @@ function updateNavigation() {
 function updateCardText(note, title, preview) {
   const kind = noteKind(note);
   let text = kind === 'mindmap' ? mindmapPreview(note.body) : previewBody(note.body);
-  if (kind === 'note') text = compactTablePreview(text);
+  if (kind === 'note') text = compactTablePreview(text).replace(/\n[ \t]*\n+/g, '\n');
+  if (kind === 'note' && !text && note.body.includes('![')) {
+    const images = [...note.body.matchAll(/!\[[^\]\n]*\]\(surge-blob:([a-f0-9-]{36})\)/gi)];
+    if (images.length) {
+      title.textContent = note.title.trim() || t('图片笔记');
+      preview.textContent = t(images.length + ' 张图片');
+      preview.hidden = false;
+      return images[0][1];
+    }
+  }
   const fromBody = kind === 'note' && !note.title.trim() && Boolean(text);
   title.classList.toggle('note-lead', fromBody);
   if (fromBody) {
@@ -392,8 +426,11 @@ function updateEditorCard(id) {
 }
 function render() {
   links = indexLinks(notes);
-  updateNavigation();
+  archiveGroups = archivedCategories(notes);
+  if (view !== 'archived' || !archiveGroups.has(archiveFolder)) archiveFolder = '';
   const folders = allFolders();
+  if (!systemViews.has(view) && archiveGroups.has(view) && !folders.includes(view)) view = 'all';
+  updateNavigation();
   const categoryRow = (folder, mobile = false) => {
     const row = document.createElement('div');
     row.className = mobile ? 'mobile-category-row' : 'folder-item-row';
@@ -409,7 +446,7 @@ function render() {
     const actions = document.createElement('button');
     actions.className = 'category-actions';
     actions.append(icon('more'));
-    actions.setAttribute('aria-label', `操作“${folder}”分类`);
+    actions.setAttribute('aria-label', t(`操作“${folder}”分类`));
     actions.onclick = () => openFolderManageDialog(folder);
     row.append(button, actions);
     return row;
@@ -438,7 +475,7 @@ function render() {
     else node.removeAttribute('aria-current');
   }
   const name = tab === 'todos' ? '待办计划' : tab === 'memos' ? '随笔' : viewName();
-  $('view-title').toggleAttribute('data-user-content', tab === 'notes' && !['all', 'pinned', 'trash', 'archived', '__uncategorized__'].includes(view));
+  $('view-title').toggleAttribute('data-user-content', tab === 'notes' && !systemViews.has(view));
   $('view-title').textContent = name;
   $('app').dataset.section = tab;
   $('capture').hidden = managementView || tab === 'todos' || selectMode;
@@ -446,6 +483,7 @@ function render() {
   $('week').hidden = true;
   if (!$('settings-panel').hidden) importReview.updateUndo();
   $('trash-back').hidden = !managementView;
+  $('trash-back').setAttribute('aria-label', t(archiveFolder ? '全部归档' : '返回笔记'));
   $('mobile-folders').hidden = tab !== 'notes';
   $('search').placeholder = tab === 'todos' ? '搜索待办' : tab === 'memos' ? '搜索随笔' : '搜索笔记';
   $('new-note').hidden = managementView || tab === 'memos';
@@ -470,14 +508,16 @@ function render() {
   $('memos').hidden = tab !== 'memos';
   $('fab').setAttribute('aria-label', tab === 'todos' ? '新建待办' : tab === 'memos' ? '记录随笔' : '新建笔记');
   const list = activeNotes();
+  renderArchiveGroups();
   $('clear-trash').hidden = view !== 'trash' || ![...notes.values()].some(note => note.deleted && !note.purged && !isFolderRecord(note));
   const total = list.length;
   $('count').textContent = view === 'trash' ? total + ' 项内容' : view === 'archived' ? total + ' 条已归档' :
     tab === 'todos' ? total + ' 组待办 · ' + list.filter(note => !todoDone(note)).length + ' 未完成' :
     tab === 'memos' ? total + ' 条随笔 · ' + list.filter(note => inInbox(note, links)).length + ' 待整理' : total + ' 条笔记';
-  $('empty').hidden = list.length > 0;
-  if (tab === 'notes' && !list.length) {
+  $('empty').hidden = list.length > 0 || (!archiveFolder && !$('archived-categories').hidden);
+  if (tab === 'notes' && !$('empty').hidden) {
     if (query) noMatches(clearSearch);
+    else if (archiveFolder) renderEmpty('这个分类里没有笔记', '', 'folder');
     else if (managementView) renderEmpty(view === 'trash' ? '回收站是空的' : '还没有归档记录', '', view === 'trash' ? 'trash' : 'archive');
     else renderEmpty('还没有笔记', '新建一篇笔记，或在上方随手记下想法。', 'note', '新建笔记', createNote);
   }
@@ -488,7 +528,8 @@ function render() {
   $('layout-toggle').setAttribute('aria-pressed', String(layout === 'grid'));
   $('layout-toggle').hidden = tab === 'todos' || tab === 'memos';
   $('sync-now').hidden = !server;
-  const appendCards = pageCards(JSON.stringify([tab, view, query, memoFilter, planFilter, weekDay]), t('加载更多'));
+  const appendCards = pageCards(JSON.stringify([tab, view, archiveFolder, query, memoFilter, planFilter, weekDay]), t('加载更多'));
+  covers.reset();
   $('notes').replaceChildren();
   if (tab === 'notes') appendCards($('notes'), 'notes', list, note => {
     const button = document.createElement('button');
@@ -501,7 +542,15 @@ function render() {
     if (selectMode) { const circle = document.createElement('span'); circle.className = 'select-circle'; circle.setAttribute('aria-hidden', 'true'); button.append(circle); }
     const title = document.createElement('h3');
     const preview = document.createElement('p');
-    updateCardText(note, title, preview);
+    const photoId = updateCardText(note, title, preview);
+    if (photoId) {
+      const cover = el('span','card-photo');
+      cover.setAttribute('aria-hidden','true');
+      cover.append(icon('image'));
+      button.classList.add('has-photo');
+      button.append(cover);
+      covers.watch(cover,photoId,note.title.trim() ? null : title);
+    }
     const footer = document.createElement('footer');
     const date = document.createElement('span');
     date.textContent = niceDate(note.updatedAt);
@@ -606,9 +655,6 @@ function openCategoryPanel() {
   $('mobile-folders').setAttribute('aria-expanded', 'true');
   renderCategoryPanel(allFolders());
 }
-function newFolder(name, pinned = false) {
-  return { id: crypto.randomUUID(), fields: { body: folderRecordBody, title: name, ...(pinned && { pinned }) } };
-}
 // Rename, move and file as one operation so quota failures cannot split a
 // category in half. Check only persisted records. Blank editor drafts stay local.
 async function saveGroup(changes, options = {}) {
@@ -641,16 +687,91 @@ function openFolderDialog(mode = 'create', oldName = '', assignId = null) {
   if (!$('folder-dialog').open) $('folder-dialog').showModal();
   $('folder-name').focus();
 }
+function renderArchiveGroups() {
+  const area = $('archived-categories');
+  area.hidden = true;
+  area.replaceChildren();
+  if (view !== 'archived' || selectMode) return;
+  const groups = [...archiveGroups.values()].filter(group => archiveFolder ? group.name === archiveFolder :
+    !query || group.name.toLowerCase().includes(query) || group.members.some(matchesQuery));
+  if (!groups.length) return;
+  area.hidden = false;
+  if (!archiveFolder) area.append(el('h2', '', t('已归档的分类')));
+  const grid = el('div', 'archive-folders');
+  for (const { name, members, incomplete } of groups.sort((a,b) => a.name.localeCompare(b.name, locale()))) {
+    const row = el('div', 'archive-group');
+    const open = button('', () => {
+      archiveFolder = name;
+      query = $('search').value = '';
+      render();
+      document.querySelector('.main').scrollTop = 0;
+      window.scrollTo(0, 0);
+      $('trash-back').focus({preventScroll:true});
+    }, 'archive-open', 'folder');
+    open.append(userText(name), el('small','',incomplete ? t('等待同步') : t(members.length + ' 条笔记')));
+    if (archiveFolder) open.disabled = true;
+    const restore = button(t('恢复分类'), () => openCategoryArchive(name, true), 'archive-restore');
+    restore.setAttribute('aria-label', t('恢复分类') + ' ' + name);
+    restore.disabled = incomplete;
+    row.append(open, restore);
+    grid.append(row);
+  }
+  area.append(grid);
+}
+
+function openCategoryArchive(name, restore = false) {
+  if (archiveGroups.get(name)?.incomplete) { toast(t('分类信息尚未同步完整，请同步后再试')); return; }
+  const plan = planCategoryArchive(notes, name, { restore, draftId });
+  if (!plan) { toast(failureText(staleWrite())); return; }
+  const previewRevision = revision;
+  const dialog = $('category-archive-dialog');
+  const confirm = $('category-archive-confirm');
+  const cancel = $('category-archive-cancel');
+  $('category-archive-title').textContent = confirm.textContent = t(restore ? '恢复分类' : '归档分类');
+  $('category-archive-name').textContent = name;
+  $('category-archive-count').textContent = t(plan.count + ' 条笔记');
+  $('category-archive-info').textContent = t(restore ? '恢复分类和随它一起归档的笔记。单独归档的笔记仍留在归档中。' :
+    '分类和其中的笔记会移到归档，可整组恢复。关联待办和提醒不受影响。');
+  $('category-archive-error').textContent = '';
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (confirm.disabled) event.preventDefault(); };
+  confirm.onclick = async () => {
+    confirm.disabled = cancel.disabled = true;
+    try {
+      await saveChanges(plan.changes, { expected:plan.expected, previewRevision });
+      dialog.close();
+      closeCategoryPanel();
+      if (restore) {
+        setView(systemViews.has(name) ? 'all' : name);
+        toast(t('已恢复分类'));
+      } else {
+        const undo = planCategoryArchive(notes, name, { restore:true });
+        const savedRevision = revision;
+        toast(t('已归档分类'), '撤销', async () => {
+          if (!undo) throw staleWrite();
+          await saveChanges(undo.changes, { expected:undo.expected, previewRevision:savedRevision });
+          setView(systemViews.has(name) ? 'all' : name);
+        });
+      }
+    } catch (error) { $('category-archive-error').textContent = failureText(error); }
+    finally { confirm.disabled = cancel.disabled = false; }
+  };
+  dialog.showModal();
+}
+
 function openFolderManageDialog(folder) {
-  closeCategoryPanel();
   $('folder-manage-title').textContent = folder;
   const row = document.createElement('div');
   row.className = 'folder-manage-row';
-  const edit = document.createElement('button');
-  edit.type = 'button'; edit.textContent = '重命名';
+  const edit = button(t('重命名'), null, '', 'memo');
   edit.onclick = () => { $('folder-manage-dialog').close(); openFolderDialog('rename', folder); };
-  const remove = document.createElement('button');
-  remove.type = 'button'; remove.className = 'delete'; remove.textContent = '删除';
+  const restore = archiveGroups.has(folder);
+  const archive = button(t(restore ? '恢复分类' : '归档分类'), () => {
+    $('folder-manage-dialog').close();
+    openCategoryArchive(folder, restore);
+  }, 'archive', 'archive');
+  archive.id = 'folder-archive';
+  const remove = button(t('删除'), null, 'delete', 'trash');
   $('folder-manage-error').textContent = '';
   remove.onclick = async () => {
     if (!confirm(t(`删除“${folder}”分类？其中的笔记会移到未分类。`))) return;
@@ -661,7 +782,8 @@ function openFolderManageDialog(folder) {
     } catch (error) { $('folder-manage-error').textContent = failureText(error); }
     finally { remove.disabled = false; }
   };
-  row.append(edit, remove);
+  if (restore) row.append(archive);
+  else row.append(edit, archive, remove);
   $('folder-manage-list').replaceChildren(row);
   if (!$('folder-manage-dialog').open) $('folder-manage-dialog').showModal();
 }
@@ -670,7 +792,8 @@ async function saveFolder(event) {
   if (!$('folder-dialog').open) return;
   const name = $('folder-name').value.trim();
   if (!name) { $('folder-error').textContent = '输入分类名称'; return; }
-  if (['all', 'pinned', 'trash', 'archived', '__new__', '__uncategorized__'].includes(name)) { $('folder-error').textContent = '请换一个分类名称'; return; }
+  if (systemViews.has(name) || name === '__new__') { $('folder-error').textContent = '请换一个分类名称'; return; }
+  if (archiveGroups.has(name)) { $('folder-error').textContent = '该分类已归档，请先恢复分类'; return; }
   if (allFolders().includes(name) && name !== renameFrom) { $('folder-error').textContent = '分类已存在'; return; }
   if ($('folder-save').disabled) return;
   $('folder-save').disabled = true;
@@ -703,7 +826,8 @@ async function removeFolders(names) {
   render();
 }
 function navigate(toTab, toView, search = '') {
-  const changed = tab !== toTab || view !== toView;
+  const changed = tab !== toTab || view !== toView || !!archiveFolder;
+  archiveFolder = '';
   discardDraft();
   exitSelection();
   tab = toTab;
@@ -775,6 +899,7 @@ function saveChanges(changes, options = {}) {
   });
 }
 async function writeChanges(changes, options) {
+  if (Object.hasOwn(options, 'previewRevision') && options.previewRevision !== revision) throw staleWrite();
   let expectedIds;
   if (options.protectSources) {
     const ops = await allOps(db);
@@ -856,6 +981,8 @@ async function changeNote(id, field, value) {
     }
     if (!String(value).trim()) return;
     draftId = null;
+    draftUntouched = false;
+    $('create-mindmap-inline').hidden = true;
     const draft = notes.get(id);
     fields.kind = draft.kind;
     if (draft.folder) fields.folder = draft.folder;
@@ -881,7 +1008,7 @@ async function changeNote(id, field, value) {
   }
   if (current === id) {
     const note = notes.get(id);
-    $('edit-date').textContent = editDate(note.updatedAt, $('note-body').textContent.length);
+    $('edit-date').textContent = editDate(note.updatedAt, editorLength());
   }
 }
 $('retry-save').onclick = async () => {
@@ -905,7 +1032,7 @@ $('retry-save').onclick = async () => {
   finally { $('retry-save').disabled = false; }
 };
 window.addEventListener('beforeunload', event => {
-  if (retryEdits.size) { event.preventDefault(); event.returnValue = true; }
+  if (retryEdits.size || attachmentSaves.size) { event.preventDefault(); event.returnValue = true; }
 });
 function discardDraft() {
   if (draftId) notes.delete(draftId);
@@ -917,7 +1044,7 @@ function createNote() {
   discardDraft();
   draftId = id;
   draftUntouched = true;
-  const folder = ['all', 'pinned', 'trash', 'archived', '__uncategorized__'].includes(view) ? '' : view;
+  const folder = systemViews.has(view) ? '' : view;
   notes.set(id, { ...emptyNote(id), folder, updatedAt: Date.now() });
   openEditor(id);
   $('create-mindmap-inline').hidden = false;
@@ -925,7 +1052,7 @@ function createNote() {
 }
 function convertDraftToMindmap() {
   const note = notes.get(draftId);
-  if (!draftId || !draftUntouched || !note || note.title || note.body) return;
+  if (!draftId || !draftUntouched || !note || note.title || note.body || attachmentSaves.size) return;
   const id = draftId;
   note.kind = 'mindmap';
   draftUntouched = false;
@@ -1486,7 +1613,7 @@ function openEditor(id, sourceCard = null) {
   $('editor').hidden = false;
   $('editor').dataset.background = backgroundColor(note);
   showEditorMenu();
-  $('attachment-actions').hidden = true;
+  hideAttachmentActions();
   $('format-toolbar').hidden = true;
   $('editor-toolbar').hidden = false;
   $('create-mindmap-inline').hidden = !(draftId === id && draftUntouched && !note.title && !note.body);
@@ -1494,9 +1621,12 @@ function openEditor(id, sourceCard = null) {
   resizeNoteTitle();
   clearAttachmentUrls();
   renderMarkdown(note.body, $('note-body'));
+  updateBodyHint();
+  $('note-body').scrollTop = 0;
+  $('note-title').scrollTop = 0;
   bodyRange = null;
   resetEditorHistory();
-  $('edit-date').textContent = editDate(note.updatedAt, $('note-body').textContent.length);
+  $('edit-date').textContent = editDate(note.updatedAt, editorLength());
   $('pin-note').replaceChildren(icon('pin'), t(note.pinned ? '取消置顶' : '置顶'));
   $('pin-note').hidden = !!note.archived;
   $('move-note').hidden = !!note.archived;
@@ -1506,19 +1636,15 @@ function openEditor(id, sourceCard = null) {
   $('restore-note').hidden = !note.deleted;
   updateFolderSelect();
   updateEditorViewport();
+  renderAttachments(id);
   if (sourceCard && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     const card = sourceCard.getBoundingClientRect();
     const box = $('editor').getBoundingClientRect();
     if (card.width && card.height && box.width && box.height) {
       const animation = transitionEditor(card, box, false);
-      animation.finished.then(() => {
-        cancelEditorTransition();
-        if (current === id) renderAttachments(id);
-      }, () => {});
-      return;
+      animation.finished.then(cancelEditorTransition, () => {});
     }
   }
-  renderAttachments(id);
 }
 function cancelEditorTransition() {
   for (const animation of editorTransition) animation.cancel();
@@ -1546,10 +1672,10 @@ function transitionEditor(card, box, closing) {
 async function editorReady(id) {
   if (!id || id !== current) return false;
   $('note-body').querySelector('.attachment-caption-input')?.blur();
-  await Promise.allSettled([...attachmentSaves]);
+  while (attachmentSaves.size) await Promise.allSettled([...attachmentSaves]);
   await attachmentWriteQueue;
   await writeQueue;
-  if (id !== current || editorClosing) return false;
+  if (id !== current || editorClosing || attachmentSaves.size) return false;
   const caption = $('note-body').querySelector('.attachment-caption-input');
   if (caption) { caption.focus(); return false; }
   if (retryEdits.has(id)) { showEditorMenu(); $('retry-save').focus(); return false; }
@@ -1560,22 +1686,35 @@ async function closeEditor() {
   const id = current;
   if (!await editorReady(id)) return;
   showEditorMenu();
+  hideAttachmentActions();
   discardDraft();
   current = null;
   render();
   const card = [...$('notes').querySelectorAll('.note-card')].find(item => item.dataset.noteId === id);
   const editor = $('editor');
+  function finishClose() {
+    if (current) return;
+    editor.hidden = true;
+    // Drop decrypted URLs, media players, undo snapshots and File references
+    // as soon as the transition has finished, even if no other note opens.
+    clearAttachmentUrls();
+    $('note-body').replaceChildren();
+    $('note-title').value = '';
+    bodyRange = pickerTarget = cancelledInsertion = editorBaseline = null;
+    editorHistory = [];
+    editorHistoryIndex = -1;
+  }
   const box = editor.getBoundingClientRect();
   const target = card?.getBoundingClientRect();
   if (!target || !target.width || !target.height || !box.width || !box.height || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     cancelEditorTransition();
-    editor.hidden = true;
+    finishClose();
     return;
   }
   editorClosing = true;
   const animation = transitionEditor(target, box, true);
   animation.finished.then(() => {
-    editor.hidden = true;
+    finishClose();
     cancelEditorTransition();
     editorClosing = false;
   }, () => { editorClosing = false; });
@@ -1599,8 +1738,37 @@ function applyKeyboardViewport(element, { layoutHeight, offsetTop, inset }) {
   element.style.setProperty('--keyboard-inset', inset + 'px');
   element.classList.toggle('keyboard-open', inset > 0);
 }
+let revealFrame;
+function revealEditorCaret() {
+  // Limit adjustment to the editor. A mobile keyboard, a decoded image or a
+  // resized title may move the caret after the browser's own focus scroll.
+  cancelAnimationFrame(revealFrame);
+  revealFrame = requestAnimationFrame(() => {
+    const body = $('note-body'), input = document.activeElement;
+    if (!current || !body.contains(input)) return;
+    let rect;
+    if (input.matches('.attachment-caption-input')) rect = input.getBoundingClientRect();
+    else {
+      const selected = getSelection();
+      if (input !== body || !selected.isCollapsed || !selected.rangeCount || !body.contains(selected.anchorNode)) return;
+      const range = selected.getRangeAt(0);
+      rect = range.getBoundingClientRect();
+      if (!rect.height) {
+        const node = range.startContainer;
+        const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+        if (element === body) return;
+        rect = element.getBoundingClientRect();
+      }
+    }
+    const view = body.getBoundingClientRect();
+    if (rect.bottom > view.bottom - 10) body.scrollTop += rect.bottom - view.bottom + 10;
+    else if (rect.top < view.top + 8) body.scrollTop -= view.top - rect.top + 8;
+  });
+}
 function updateEditorViewport() {
   applyKeyboardViewport($('editor'), visibleViewport());
+  if (attachmentTarget) positionAttachmentActions();
+  if ($('editor').classList.contains('keyboard-open')) revealEditorCaret();
 }
 // Reflow of a panel after Android opens the IME happens after the
 // browser's own focus scroll. Move the panel only, preserving page position.
@@ -1652,18 +1820,20 @@ async function sync(forReset=false) {
   status('正在同步…');
   try {
     await writeQueue;
-    if ((await getMeta(db,'salt')) !== sessionSalt || (await getMeta(db,'generation')) !== generation) {
+    const batch = await readSyncBatch(db);
+    if (!sameVault(batch)) {
       status('同步口令已变更，请重新打开应用','error');
       return false;
     }
-    const pendingBlobs = (await allBlobs(db)).filter(blob => blob.localPending);
-    for (const blob of pendingBlobs) {
+    for (const blob of batch.pendingBlobs) {
       await uploadBlob(server, token, blob, sessionSalt);
       await putBlobs(db, [{ ...blob, localPending: false }], vaultGuard());
     }
-    const all = await allOps(db);
-    const { pending, blocked } = planUploads(all);
+    const { pending, blocked } = planUploads(batch.ops);
     syncWarning(blocked);
+    // IndexedDB returns random operation IDs. Send members before their
+    // archive marker, including when a logical batch spans HTTP requests.
+    pending.sort((a, b) => a.clock - b.clock);
     const result = await exchange(server, token, cursor, pending.map(cleanOp), sessionSalt);
     // Serialize only the local merge. Edits can continue during network I/O.
     await enqueueWrite(async () => {
@@ -1693,7 +1863,8 @@ async function sync(forReset=false) {
         clock = Math.max(clock, nextState.maxClock, revision || 0);
         render();
         queueReminderSync();
-        if (current && !retryEdits.has(current) && !$('editor').hidden && !$('editor').contains(document.activeElement) && !document.querySelector('dialog[open]')) openEditor(current);
+        if (current && !retryEdits.has(current) && !attachmentSaves.size && !$('editor').hidden &&
+          !$('editor').contains(document.activeElement) && !document.querySelector('dialog[open]')) openEditor(current);
       }
     });
     completed = true;
@@ -1717,9 +1888,10 @@ async function sync(forReset=false) {
     let pending = false;
     if (completed) {
       try {
-        const [opsLeft, blobsLeft] = await Promise.all([allOps(db), allBlobs(db)]);
-        const queue = planUploads(opsLeft);
-        pending = queue.pending.length > 0 || blobsLeft.some(blob => blob.localPending);
+        const remaining = await readSyncBatch(db);
+        if (!sameVault(remaining)) throw staleWrite();
+        const queue = planUploads(remaining.ops);
+        pending = queue.pending.length > 0 || remaining.pendingBlobs.length > 0;
         syncWarning(queue.blocked);
         if (!server) status('仅本机');
         else if (queue.blocked.size) status('部分仅在本机', 'error');
@@ -1974,35 +2146,72 @@ function focusRange(range = editorRange()) {
   selection.removeAllRanges();
   selection.addRange(range);
 }
+function updateBodyHint() {
+  const body = $('note-body'), first = body.firstChild;
+  const empty = !first || (!first.nextSibling && (first.nodeName === 'BR' ||
+    (first.matches?.('p,div') && !first.textContent && !first.querySelector(':not(br)') && first.childElementCount < 2)));
+  body.toggleAttribute('data-empty', !composingBody && !!empty);
+}
+function editorLength() {
+  const body = $('note-body');
+  let length = body.textContent.length;
+  for (const figure of body.querySelectorAll('figure')) length -= figure.textContent.length;
+  return length;
+}
 function saveEditorBody() {
+  updateBodyHint();
   if (current) return changeNote(current, 'body', serializeMarkdown($('note-body')));
 }
-function caretSnapshot(range) {
-  const body = $('note-body');
-  if (!range || !body.contains(range.startContainer)) return null;
-  const path = [];
-  let node = range.startContainer;
-  while (node && node !== body) {
-    path.unshift([...node.parentNode.childNodes].indexOf(node));
-    node = node.parentNode;
+const typingCommands = ['bold','italic','underline','strikeThrough'];
+function caretSnapshot() {
+  const title = $('note-title');
+  if (document.activeElement === title) {
+    return { title:true, start:title.selectionStart, end:title.selectionEnd, direction:title.selectionDirection };
   }
-  return { path, offset: range.startOffset };
+  const root = $('note-body');
+  const range = currentEditorRange();
+  function point(node, offset) {
+    const path = [];
+    for (; node && node !== root; node = node.parentNode) path.unshift([...node.parentNode.childNodes].indexOf(node));
+    return { path, offset };
+  }
+  const selection = getSelection();
+  const backwards = !range.collapsed && selection?.anchorNode === range.endContainer && selection.anchorOffset === range.endOffset;
+  const typing = range.collapsed && document.activeElement === root ?
+    typingCommands.filter(command => document.queryCommandState(command)) : null;
+  return { start:point(range.startContainer, range.startOffset), end:point(range.endContainer, range.endOffset), backwards, typing };
 }
-function rangeFromCaretSnapshot(snapshot) {
-  const body = $('note-body');
-  if (!snapshot) return null;
-  let node = body;
-  for (const index of snapshot.path) {
-    node = node.childNodes[index];
-    if (!node) return null;
+function restoreEditorCaret(snapshot) {
+  if (snapshot?.title) {
+    const title = $('note-title');
+    title.focus({preventScroll:true});
+    title.setSelectionRange(snapshot.start, snapshot.end, snapshot.direction);
+    return;
   }
-  const range = document.createRange();
+  const root = $('note-body');
+  function point({ path, offset }) {
+    let node = root;
+    for (const index of path) node = node.childNodes[index];
+    return [node, Math.min(offset, node.nodeType === Node.TEXT_NODE ? node.length : node.childNodes.length)];
+  }
   try {
-    if (node.nodeType === Node.TEXT_NODE) range.setStart(node, Math.min(snapshot.offset, node.length));
-    else range.setStart(node, Math.min(snapshot.offset, node.childNodes.length));
-    range.collapse(true);
-    return range;
-  } catch { return null; }
+    const start = point(snapshot.start), end = point(snapshot.end);
+    root.focus({preventScroll:true});
+    const selection = getSelection();
+    if (snapshot.backwards) selection.setBaseAndExtent(...end, ...start);
+    else selection.setBaseAndExtent(...start, ...end);
+    if (snapshot.typing && selection.isCollapsed) {
+      for (const command of typingCommands) {
+        if (document.queryCommandState(command) !== snapshot.typing.includes(command)) document.execCommand(command);
+      }
+    }
+    bodyRange = selection.getRangeAt(0).cloneRange();
+    revealEditorCaret();
+  } catch { focusIn(root.lastElementChild || root, false); }
+}
+function rememberSelection() {
+  if (historyRestoring || historyMutationDepth || !editorHistory[editorHistoryIndex]) return;
+  editorHistory[editorHistoryIndex].caret = caretSnapshot();
 }
 function editorSnapshot() {
   const body = $('note-body');
@@ -2010,6 +2219,8 @@ function editorSnapshot() {
   for (const card of clone.querySelectorAll('.rich-attachment[data-blob-id]')) {
     card.replaceChildren();
     delete card.dataset.loaded;
+    delete card.dataset.failed;
+    card.removeAttribute('aria-expanded');
     card.classList.remove('image-attachment');
     card.removeAttribute('style');
     card.removeAttribute('tabindex');
@@ -2021,7 +2232,7 @@ function editorSnapshot() {
     if (originals[index]?.checked) input.setAttribute('checked', '');
     else input.removeAttribute('checked');
   });
-  return { title: $('note-title').value, html: clone.innerHTML, caret: caretSnapshot(currentEditorRange()) };
+  return { title: $('note-title').value, html: clone.innerHTML, caret: caretSnapshot() };
 }
 function currentEditorRange() {
   const body = $('note-body');
@@ -2037,14 +2248,15 @@ function updateHistoryButtons() {
   const undo = $('edit-undo'), redo = $('edit-redo');
   if (!undo || !redo) return;
   const locked = !current || historyRestoring || $('editor').hidden;
-  undo.disabled = locked || editorHistoryIndex <= 0;
-  redo.disabled = locked || editorHistoryIndex >= editorHistory.length - 1;
+  undo.disabled = locked || (!pendingInsertions.size && editorHistoryIndex <= 0);
+  redo.disabled = locked || (!cancelledInsertion && editorHistoryIndex >= editorHistory.length - 1);
 }
 function pushEditorHistory() {
   if (historyRestoring || !current) return;
   const snapshot = editorSnapshot();
   const entry = editorHistory[editorHistoryIndex];
   if (entry && entry.html === snapshot.html && entry.title === snapshot.title) { entry.caret = snapshot.caret; updateHistoryButtons(); return; }
+  cancelledInsertion = null;
   editorHistory = editorHistory.slice(0, editorHistoryIndex + 1);
   editorHistory.push(snapshot);
   if (editorHistory.length > 240) editorHistory.shift();
@@ -2052,6 +2264,7 @@ function pushEditorHistory() {
   updateHistoryButtons();
 }
 function resetEditorHistory() {
+  cancelledInsertion = null;
   historyMutationDepth = 0;
   editorHistory = [editorSnapshot()];
   editorHistoryIndex = 0;
@@ -2078,11 +2291,14 @@ function restoreEditorSnapshot(entry) {
     const nextTitle = entry.title ?? '';
     const titleChanged = title.value !== nextTitle;
     if (titleChanged) { title.value = nextTitle; resizeNoteTitle(); }
+    cancelledInsertion = null;
+    for (const job of pendingInsertions) job.controller.abort();
+    pendingInsertions.clear();
     body.innerHTML = entry.html;
+    updateBodyHint();
     clearAttachmentUrls();
-    const range = rangeFromCaretSnapshot(entry.caret);
-    if (range) { focusRange(range); bodyRange = range.cloneRange(); }
-    else focusIn(body.lastElementChild || body, false);
+    hideAttachmentActions();
+    restoreEditorCaret(entry.caret);
     if (titleChanged) changeNote(current, 'title', nextTitle);
     if (serializeMarkdown(body) !== previousBody) saveEditorBody();
     renderAttachments(current);
@@ -2093,12 +2309,26 @@ function restoreEditorSnapshot(entry) {
 }
 function undoEditor() {
   if (!current || historyRestoring) return;
+  const job = [...pendingInsertions].at(-1);
+  if (job) {
+    job.controller.abort();
+    pendingInsertions.delete(job);
+    cancelledInsertion = job;
+    $('attachment-progress').hidden = !pendingInsertions.size;
+    updateHistoryButtons();
+    toast(t('已取消插入'));
+    return;
+  }
   pushEditorHistory();
   if (editorHistoryIndex <= 0) { updateHistoryButtons(); return; }
   editorHistoryIndex--;
   restoreEditorSnapshot(editorHistory[editorHistoryIndex]);
 }
 function redoEditor() {
+  if (cancelledInsertion && cancelledInsertion.noteId === current) {
+    storeFiles(cancelledInsertion.entries, cancelledInsertion);
+    return;
+  }
   if (!current || historyRestoring || editorHistoryIndex >= editorHistory.length - 1) { updateHistoryButtons(); return; }
   editorHistoryIndex++;
   restoreEditorSnapshot(editorHistory[editorHistoryIndex]);
@@ -2107,6 +2337,7 @@ function runHistoryShortcut(redo) {
   if (redo) redoEditor(); else undoEditor();
 }
 function handleHistoryKey(event) {
+  if (event.isComposing || composingTitle || composingBody || event.keyCode === 229) return false;
   if (event.target?.closest?.('.attachment-caption-input')) return false;
   const modifier = event.metaKey || event.ctrlKey;
   if (!modifier || event.altKey) return false;
@@ -2296,17 +2527,21 @@ function rangeHasContentAfter(range, node) {
   for (const input of fragment.querySelectorAll('input')) input.remove();
   return !!(fragment.textContent || '').replace(/[\u00a0\u200b]/g, '').trim() || !!fragment.querySelector('.rich-attachment, img');
 }
+function checklistStart(checkbox) {
+  // New items may share a text node with the spacer. Loaded items can
+  // instead have a separate spacer followed by formatted text.
+  const spacer = checkbox.nextSibling;
+  const caret = document.createRange();
+  if (spacer?.nodeType === Node.TEXT_NODE && /^[ \u00a0]/.test(spacer.data)) caret.setStart(spacer, 1);
+  else caret.setStartAfter(checkbox);
+  caret.collapse(true);
+  return caret;
+}
 function focusItemStart(item) {
   if (!item) return;
   const checkbox = item.querySelector(':scope > input[type="checkbox"]');
-  if (checkbox) {
-    const spacer = checkbox.nextSibling;
-    const caret = document.createRange();
-    if (spacer?.nodeType === Node.TEXT_NODE) caret.setStart(spacer, spacer.length);
-    else caret.setStartAfter(checkbox);
-    caret.collapse(true);
-    focusRange(caret);
-  } else focusIn(item, true);
+  if (checkbox) focusRange(checklistStart(checkbox));
+  else focusIn(item, true);
 }
 function splitListForInsert(list, item, range, node) {
   let rootList = list;
@@ -2403,56 +2638,76 @@ function insertBlock(node) {
     else if (block) block.after(node);
     else body.append(node);
     const caret = document.createRange();
-    const nonEditable = node.matches('.rich-attachment');
-    const nextBlock = node.nextElementSibling;
-    if (nonEditable && nextBlock && nextBlock.matches('p, li, h1, h2, h3, h4, h5, h6, blockquote')) {
-      if (nextBlock.matches('li')) focusItemStart(nextBlock);
-      else {
-        caret.selectNodeContents(nextBlock);
-        caret.collapse(true);
-        focusRange(caret);
-      }
-    } else {
-      const after = nonEditable ? document.createElement('p') : null;
-      if (after) node.after(after);
-      const target = after || node.querySelector('td, li') || node;
-      caret.selectNodeContents(target);
-      caret.collapse(target.tagName !== 'LI');
-      focusRange(caret);
-    }
+    const target = node.querySelector('td, li') || node;
+    caret.selectNodeContents(target);
+    caret.collapse(target.tagName !== 'LI');
+    focusRange(caret);
     return saveEditorBody();
   } finally { endHistoryMutation(); }
 }
+function checkboxItem(text = '', done = false) {
+  const item = document.createElement('li');
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.contentEditable = 'false';
+  checkbox.checked = done;
+  item.append(checkbox, document.createTextNode('\u00a0' + text));
+  return item;
+}
 function insertTask() {
   if (!current) return;
-  const range = editorRange();
-  const currentItem = listItemAtRange(range);
+  const currentItem = listItemAtRange(editorRange());
   if (currentItem) {
     beginHistoryMutation();
     try {
-      const item = document.createElement('li');
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.contentEditable = 'false';
-      item.append(checkbox, document.createTextNode('\u00a0'));
+      const item = checkboxItem();
       currentItem.after(item);
-      const spacer = item.childNodes[1];
-      const caret = document.createRange();
-      caret.setStart(spacer, spacer.length);
-      caret.collapse(true);
-      focusRange(caret);
+      focusItemStart(item);
       saveEditorBody();
     } finally { endHistoryMutation(); }
     return;
   }
   const list = document.createElement('ul');
-  const item = document.createElement('li');
-  const checkbox = document.createElement('input');
-  checkbox.type = 'checkbox';
-  checkbox.contentEditable = 'false';
-  item.append(checkbox, document.createTextNode('\u00a0'));
-  list.append(item);
+  list.append(checkboxItem());
   insertBlock(list);
+}
+
+// A multi-line paste into a checkbox list should not produce plain bullets
+// after the first line. Keep the current item's prefix and trailing content.
+function insertChecklistLines(event, value) {
+  if (!value || !/[\r\n]/.test(value) || !event.cancelable) return false;
+  let range = editorRange();
+  const item = listItemAtRange(range);
+  const checkbox = item?.querySelector(':scope > input[type=checkbox]');
+  if (!checkbox || closestListItem(range.endContainer) !== item || !range.collapsed) return false;
+  const lines = taskLines(value);
+  if (lines.length < 2) return false;
+  const start = checklistStart(checkbox);
+  if (range.compareBoundaryPoints(Range.START_TO_START, start) < 0) range = start;
+  event.preventDefault();
+  beginHistoryMutation();
+  try {
+    const tail = document.createRange();
+    tail.selectNodeContents(item);
+    const nested = item.querySelector(':scope > ul,:scope > ol');
+    if (nested) tail.setEndBefore(nested);
+    tail.setStart(range.startContainer,range.startOffset);
+    const trailing = tail.extractContents();
+    const first = lines.shift();
+    if (first.done && !item.textContent.trim()) checkbox.checked = true;
+    range.insertNode(document.createTextNode(first.text));
+    const rows = lines.map(line => checkboxItem(line.text,line.done));
+    item.after(...rows);
+    const last = rows.at(-1);
+    const text = last.lastChild;
+    last.append(trailing);
+    const caret = document.createRange();
+    caret.setStart(text,text.length);
+    caret.collapse(true);
+    focusRange(caret);
+    saveEditorBody();
+  } finally { endHistoryMutation(); }
+  return true;
 }
 function focusIn(node, atStart = false) {
   if (!node.textContent && !node.querySelector('*')) node.replaceChildren(document.createElement('br'));
@@ -2685,7 +2940,22 @@ function selectedFormatUnits(range) {
   for (let index = startIndex; index <= Math.min(children.length - 1, endIndex); index++) {
     const child = children[index];
     if (child.tagName === 'OL' || child.tagName === 'UL') units.push(...selectList(child));
-    else if (child.matches('p, div, h1, h2, h3, h4, h5, h6, blockquote')) units.push({ kind: 'block', el: child });
+    else if (child.matches('blockquote') && child.querySelector(':scope > p, :scope > div')) {
+      for (const paragraph of child.children) {
+        if (paragraph.matches('p,div') && range.intersectsNode(paragraph)) units.push({kind:'block',el:paragraph,quote:child});
+      }
+    } else if (child.matches('p, div, h1, h2, h3, h4, h5, h6, blockquote')) units.push({ kind: 'block', el: child });
+  }
+  // Dragging to the start of the next line leaves that line unselected.
+  // Browsers may report a text offset of 0 or the boundary of an element.
+  if (!range.collapsed && units.length > 1) {
+    const last = units.at(-1).el;
+    if (last.contains(range.endContainer)) {
+      const prefix = document.createRange();
+      prefix.selectNodeContents(last);
+      prefix.setEnd(range.endContainer, range.endOffset);
+      if (!prefix.toString().trim()) units.pop();
+    }
   }
   return units;
 }
@@ -2750,6 +3020,31 @@ function convertNestedListType(kind) {
   restoreSelectionState(selectionState);
   return true;
 }
+// Block conversions move the existing text nodes. A live Range collapses when
+// its parent is detached. Retain the endpoints (including reverse selections)
+// so another toolbar command can operate on the same text.
+function rememberFormatRange(range) {
+  const body = $('note-body');
+  const point = (node, offset, end) => {
+    if (node.nodeType === Node.TEXT_NODE) return [node, offset];
+    let child = node.childNodes[offset - Number(end)];
+    if (!child) return [node, offset];
+    while (child.firstChild && !child.matches?.('figure,table')) child = end ? child.lastChild : child.firstChild;
+    return [child, end ? child.length ?? child.childNodes.length : 0];
+  };
+  const start = point(range.startContainer, range.startOffset, false);
+  const end = range.collapsed ? start : point(range.endContainer, range.endOffset, true);
+  const selection = getSelection();
+  const backwards = selection.anchorNode === range.endContainer && selection.anchorOffset === range.endOffset;
+  return () => {
+    if (!body.contains(start[0]) || !body.contains(end[0])) return false;
+    body.focus({preventScroll:true});
+    if (backwards) selection.setBaseAndExtent(...end, ...start);
+    else selection.setBaseAndExtent(...start, ...end);
+    bodyRange = selection.getRangeAt(0).cloneRange();
+    return true;
+  };
+}
 function convertSelection(kind) {
   if (convertNestedListType(kind)) return { focusTarget: null };
   const body = $('note-body');
@@ -2757,11 +3052,12 @@ function convertSelection(kind) {
   if (!units.length) return { focusTarget: null };
   const targetTag = kind === 'unordered' ? 'UL' : kind === 'ordered' ? 'OL' : kind === 'quote' ? 'BLOCKQUOTE' : kind.toUpperCase();
   const toggleOff = kind === 'quote'
-    ? units.every(unit => unit.kind === 'block' && unit.el.tagName === 'BLOCKQUOTE')
+    ? units.every(unit => unit.quote || unit.el.tagName === 'BLOCKQUOTE')
     : /^h[1-6]$/.test(kind)
       ? units.every(unit => unit.kind === 'block' && unit.el.tagName === targetTag)
       : units.every(unit => unit.kind === 'li' && unit.listTag === targetTag);
   const selectedByList = new Map();
+  const selectedQuotes = new Set();
   const selectedBlocks = new Set();
   const unitMap = new Map();
   for (const unit of units) {
@@ -2769,11 +3065,26 @@ function convertSelection(kind) {
     if (unit.kind === 'li') {
       if (!selectedByList.has(unit.list)) selectedByList.set(unit.list, new Set());
       selectedByList.get(unit.list).add(unit.el);
-    } else selectedBlocks.add(unit.el);
+    } else if (unit.quote) selectedQuotes.add(unit.quote);
+    else selectedBlocks.add(unit.el);
   }
   const entries = [];
   for (const child of [...body.childNodes]) {
     if (child.nodeType !== Node.ELEMENT_NODE) { entries.push({ node: child }); continue; }
+    if (selectedQuotes.has(child)) {
+      // Keep paragraphs outside the selection quoted and in their original order.
+      let remainder;
+      for (const paragraph of [...child.childNodes]) {
+        if (unitMap.has(paragraph)) {
+          entries.push({unit:unitMap.get(paragraph)});
+          remainder = null;
+        } else {
+          if (!remainder) entries.push({node:remainder = child.cloneNode(false)});
+          remainder.append(paragraph);
+        }
+      }
+      continue;
+    }
     const selectedItems = selectedByList.get(child);
     if (selectedItems?.size) {
       const items = [...child.children].filter(element => element.tagName === 'LI');
@@ -2921,21 +3232,19 @@ function applyFormat(kind) {
     } finally { endHistoryMutation(); }
     return;
   }
-  const body = $('note-body');
   const range = editorRange();
-  const origin = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer : range.startContainer.parentElement;
-  const item = origin?.closest('li, blockquote > p');
-  let block = origin;
-  while (block && block.parentElement !== body) block = block.parentElement;
-  if (!block || block.matches('.rich-attachment, table')) return;
+  const block = topLevelElement(range.startContainer, range.startOffset);
+  if (!block || (range.collapsed && block.matches('.rich-attachment, table'))) return;
   if (kind.startsWith('align-')) {
-    const target = item?.matches('blockquote > p') ? item : block;
-    if (!target.matches('p, h1, h2, h3, h4, h5, h6')) return;
+    const targets = selectedFormatUnits(range).map(unit => unit.el).filter(el => el.matches('p, div, h1, h2, h3, h4, h5, h6'));
+    if (!targets.length) return;
     beginHistoryMutation();
     try {
-      if (kind === 'align-left') delete target.dataset.align;
-      else target.dataset.align = kind.slice(6);
-      focusIn(target);
+      for (const target of targets) {
+        if (kind === 'align-left') delete target.dataset.align;
+        else target.dataset.align = kind.slice(6);
+      }
+      focusRange(range);
       saveEditorBody();
     } finally { endHistoryMutation(); }
     return;
@@ -2954,8 +3263,9 @@ function applyFormat(kind) {
   if (kind === 'quote' || kind === 'unordered' || kind === 'ordered' || /^h[1-6]$/.test(kind)) {
     beginHistoryMutation();
     try {
+      const restore = rememberFormatRange(range);
       const { focusTarget } = convertSelection(kind);
-      if (focusTarget) focusIn(focusTarget, false);
+      if (focusTarget && !restore()) focusIn(focusTarget, false);
       saveEditorBody();
     } finally { endHistoryMutation(); }
   }
@@ -2974,13 +3284,26 @@ function clearAttachmentUrls() {
   for (const url of attachmentUrls) URL.revokeObjectURL(url);
   attachmentUrls = [];
 }
+function updatePhotoDetails(card, payload) {
+  const image = card.querySelector('img');
+  if (!image) return;
+  image.alt = payload.caption || t(payload.kind === 'mindmap' ? '思维导图' : payload.kind === 'drawing' ? '绘图' : '图片');
+  card.style.setProperty('--image-scale', String(payload.scale || 1));
+  const caption = card.querySelector('figcaption');
+  if (!payload.caption) caption?.remove();
+  else if (caption) caption.textContent = payload.caption;
+  else card.append(el('figcaption', '', payload.caption));
+}
 async function renderAttachments(id) {
   for (const card of $('note-body').querySelectorAll('.rich-attachment[data-blob-id]')) {
     const blobId = card.dataset.blobId;
-    if (card.dataset.loaded === 'true') continue;
+    if (card.dataset.loaded || card.dataset.failed) continue;
+    card.dataset.loaded = 'loading';
+    if (card.dataset.marker.startsWith('!')) card.textContent = t('正在读取图片…');
     try {
       const payload = await payloadFor(blobId);
-      if (current !== id || !card.isConnected) return;
+      if (current !== id) return;
+      if (!card.isConnected || card.dataset.blobId !== blobId) continue;
       card.replaceChildren();
       card.dataset.loaded = 'true';
       if (payload.kind === 'password') {
@@ -3000,27 +3323,47 @@ async function renderAttachments(id) {
       attachmentUrls.push(url);
       if (['image', 'camera', 'drawing', 'mindmap'].includes(payload.kind)) {
         card.classList.add('image-attachment');
-        card.style.setProperty('--image-scale', String(payload.scale || 1));
         const image = document.createElement('img');
+        image.draggable = false;
+        image.onload = revealEditorCaret;
+        image.onerror = () => {
+          if (!card.contains(image)) return;
+          if (attachmentTarget === card) hideAttachmentActions();
+          card.classList.remove('image-attachment');
+          card.removeAttribute('role');
+          card.removeAttribute('tabindex');
+          card.removeAttribute('aria-label');
+          card.onpointerdown = card.onclick = card.onkeydown = null;
+          const link = el('a', '', t('下载'));
+          link.download = payload.name || 'image';
+          link.href = url;
+          card.replaceChildren(el('span', '', t('图片无法显示')), link);
+        };
         image.src = url;
-        image.alt = payload.caption || (payload.kind === 'mindmap' ? '思维导图' : payload.kind === 'drawing' ? '绘图' : '图片');
         card.append(image);
-        if (payload.caption) { const caption = document.createElement('figcaption'); caption.textContent = payload.caption; card.append(caption); }
+        updatePhotoDetails(card, payload);
         card.tabIndex = 0;
         card.setAttribute('role', 'button');
         card.setAttribute('aria-label', payload.kind === 'drawing' ? '绘图操作' : payload.kind === 'mindmap' ? '导图操作' : '图片操作');
-        let pointerHandledAt = -Infinity;
         const ignoreCardPointer = event => event.target.closest('.attachment-caption-input, input, button, a, audio');
-        card.onpointerdown = event => {
-          if (ignoreCardPointer(event)) return;
+        card.onkeydown = event => {
+          if (event.target !== card || !['Enter', ' '].includes(event.key)) return;
           event.preventDefault(); event.stopPropagation();
-          pointerHandledAt = performance.now();
           showAttachmentActions(card, payload);
+          if (!$('attachment-actions').hidden) $('attachment-actions').querySelector('button').focus({preventScroll:true});
+        };
+        card.onpointerdown = event => {
+          if (ignoreCardPointer(event) || event.button !== 0) return;
+          // A drag over an image should scroll. Let the browser distinguish a
+          // tap from a pan and open controls only for a completed click.
+          event.preventDefault();
         };
         card.onclick = event => {
           if (ignoreCardPointer(event)) return;
+          event.preventDefault();
           event.stopPropagation();
-          if (performance.now() - pointerHandledAt > 500) showAttachmentActions(card, payload);
+          card.focus({preventScroll:true});
+          showAttachmentActions(card, payload);
         };
       } else if (payload.kind === 'audio') {
         const label = document.createElement('span'); label.textContent = payload.name || '录音'; card.append(label);
@@ -3037,19 +3380,36 @@ async function renderAttachments(id) {
         card.append(link);
       }
     } catch {
-      card.textContent = '附件暂不可用';
+      if (current !== id || !card.isConnected || card.dataset.blobId !== blobId) continue;
+      delete card.dataset.loaded;
+      card.dataset.failed = 'true';
+      card.replaceChildren(el('span', '', t('附件暂不可用')), button(t('重新加载'), () => {
+        delete card.dataset.failed;
+        renderAttachments(id);
+      }));
     }
   }
 }
-function hideAttachmentActions() { $('attachment-actions').hidden = true; attachmentTarget = attachmentPayload = null; }
+function hideAttachmentActions() {
+  $('attachment-actions').hidden = true;
+  attachmentTarget?.removeAttribute('aria-expanded');
+  attachmentTarget = attachmentPayload = null;
+}
 function showAttachmentActions(card, payload) {
   if (attachmentTarget === card && !$('attachment-actions').hidden) { hideAttachmentActions(); return; }
+  hideAttachmentActions();
   attachmentTarget = card;
+  card.setAttribute('aria-expanded', 'true');
   attachmentPayload = payload;
   const actions = $('attachment-actions');
   actions.hidden = false;
   actions.querySelector('[data-attachment-action="mindmap"]').hidden = payload.kind !== 'mindmap' || !payload.outline;
-  const rect = card.getBoundingClientRect();
+  positionAttachmentActions();
+}
+function positionAttachmentActions() {
+  if (!attachmentTarget) return;
+  const actions = $('attachment-actions');
+  const rect = attachmentTarget.getBoundingClientRect();
   const width = actions.offsetWidth || 290;
   const height = actions.offsetHeight || 54;
   const { offsetTop, visible, layoutHeight } = visibleViewport();
@@ -3064,12 +3424,13 @@ function showAttachmentActions(card, payload) {
   const top = below + height <= viewBottom ? below : above >= viewTop ? above : Math.max(viewTop, viewBottom - height);
   actions.style.top = Math.max(viewTop, Math.min(top, viewBottom - height)) + 'px';
 }
-function replaceAttachmentPayload(card, payload) {
+function replaceAttachmentPayload(card, payload, details = null) {
   const run = attachmentWriteQueue.catch(() => {}).then(async () => {
     if (!card?.isConnected || !current) return;
     const id = crypto.randomUUID();
     const guard = vaultGuard();
-    await putBlobs(db, [{ id, ciphertext: await encryptValue(key, payload), localPending: true }], guard);
+    const next = details ? { ...payload, ...details } : payload;
+    await putBlobs(db, [{ id, ciphertext: await encryptValue(key, next), localPending: true }], guard);
     if (!card.isConnected || !current) return;
     const name = (payload.name || '图片').replace(/[\]\n]/g, '_');
     beginHistoryMutation();
@@ -3077,59 +3438,156 @@ function replaceAttachmentPayload(card, payload) {
     try {
       card.dataset.marker = `![${name}](surge-blob:${id})`;
       card.dataset.blobId = id;
-      delete card.dataset.loaded;
-      card.classList.remove('image-attachment');
-      card.replaceChildren();
+      if (details) {
+        // A new encrypted revision preserves undo, but changing just the
+        // caption or scale does not require another full image decode.
+        Object.assign(payload, details);
+        updatePhotoDetails(card, payload);
+      } else {
+        delete card.dataset.loaded;
+        card.classList.remove('image-attachment');
+        card.replaceChildren();
+      }
       hideAttachmentActions();
       saving = saveEditorBody();
     } finally { endHistoryMutation(); }
     await saving;
-    await renderAttachments(current);
+    if (!details) await renderAttachments(current);
     scheduleSync();
   });
   attachmentWriteQueue = run.catch(() => {});
   return run;
 }
-async function storePayload(payload, noteId = current) {
-  if (!noteId) return;
-  const id = crypto.randomUUID();
-  const guard = vaultGuard();
-  await putBlobs(db, [{ id, ciphertext: await encryptValue(key, payload), localPending: true }], guard);
-  const name = (payload.name || '附件').replace(/[\]\n]/g, '_');
-  const image = ['image', 'camera', 'drawing', 'mindmap'].includes(payload.kind);
-  const marker = `${image ? '!' : ''}[${name}](surge-blob:${id})`;
-  if (current === noteId) await insertBlock(attachmentNode(marker));
-  else {
-    const stored = notes.get(noteId)?.body || '';
-    await changeNote(noteId, 'body', stored + (stored && !stored.endsWith('\n') ? '\n' : '') + marker);
-  }
-  scheduleSync();
-  if (current === noteId) await renderAttachments(noteId);
+function insertionTarget() {
+  return { noteId:current, range:editorRange() };
 }
-async function readFileBytes(file) {
-  let lastError;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try { return new Uint8Array(await file.arrayBuffer()); }
-    catch (error) {
-      lastError = error;
-      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 120));
-    }
+
+function insertAtTarget(target, nodes) {
+  const body = $('note-body'), range = target.range;
+  range.collapse(false);
+  const samePosition = other => range.compareBoundaryPoints(Range.START_TO_START, other) === 0;
+  // Another paste can arrive at the same caret before this file has been
+  // decoded. Advance those destinations in order. Preserve later typing.
+  const queued = [...pendingInsertions].filter(job => job !== target && job.noteId === current);
+  const selected = document.activeElement === body ? editorRange() : null;
+  const keep = selected && (!selected.collapsed || !samePosition(selected)) ? bookmarkRange(selected) : null;
+  const bookmarks = queued.map(job => samePosition(job.range) ? null : bookmarkRange(job.range));
+  let next;
+  try {
+    const item = listItemAtRange(range);
+    if (item) {
+      splitListForInsert(item.parentElement, item, range, nodes[0]);
+      nodes[0].after(...nodes.slice(1));
+    } else focusIn(insertMediaBlocks(body, range, nodes), true);
+    next = editorRange();
+  } finally {
+    queued.forEach((job,i) => { job.range = bookmarks[i]?.() || next?.cloneRange() || job.range; });
+    const restored = keep?.();
+    if (restored && body.contains(restored.commonAncestorContainer)) focusRange(restored);
   }
-  throw lastError;
+  bodyRange = editorRange();
+}
+
+async function storePayloads(entries, target) {
+  const { noteId, range } = target;
+  if (!noteId || current !== noteId || editorClosing) throw staleWrite();
+  const signal = target.controller?.signal;
+  const guard = vaultGuard();
+  const nodes = [], blobs = [];
+  for (const { payload, text } of entries) {
+    if (signal?.aborted) return;
+    if (text) {
+      const paragraph = document.createElement('p');
+      paragraph.textContent = text.trim();
+      nodes.push(paragraph);
+      continue;
+    }
+    const id = crypto.randomUUID();
+    blobs.push({ id, ciphertext:await encryptValue(key, payload), localPending:true });
+    const name = (payload.name || '附件').replace(/[\]\r\n]/g, '_');
+    const image = ['image', 'camera', 'drawing', 'mindmap'].includes(payload.kind);
+    nodes.push(attachmentNode((image ? '!' : '') + '[' + name + '](surge-blob:' + id + ')'));
+  }
+  if (!nodes.length || signal?.aborted) return;
+  const body = $('note-body');
+  function checkTarget() {
+    if (current !== noteId || editorClosing || !body.contains(range.commonAncestorContainer)) throw staleWrite();
+  }
+  // Splitting a live IME composition can discard the uncommitted text.
+  // A cancelled job should never wait for the user to finish typing.
+  const waitForText = () => new Promise(resolve => {
+    body.addEventListener('compositionend',resolve,{once:true,signal});
+    signal?.addEventListener('abort',resolve,{once:true});
+  });
+  if (composingBody) await waitForText();
+  if (signal?.aborted) return;
+  checkTarget();
+  if (blobs.length) await putBlobs(db, blobs, { ...guard, signal });
+  if (composingBody && !signal?.aborted) await waitForText();
+  if (signal?.aborted) return;
+  checkTarget();
+  pendingInsertions.delete(target);
+  beginHistoryMutation();
+  let saving;
+  try {
+    insertAtTarget(target, nodes);
+    saving = saveEditorBody();
+  } finally { endHistoryMutation(); }
+  await saving;
+  if (current === noteId) await renderAttachments(noteId);
+  revealEditorCaret();
+}
+function storePayload(payload, noteId = current) {
+  return storePayloads([{payload}], { noteId, range:editorRange() });
+}
+
+// Capture both the destination and the entire job before the first await.
+// Back, task conversion and the next editor must wait for all selected files.
+function storeFiles(entries, target = insertionTarget()) {
+  if (!target.noteId || target.noteId !== current || !entries.length) return;
+  const progress = $('attachment-progress');
+  target = { noteId:target.noteId, range:target.range.cloneRange(), entries, controller:new AbortController() };
+  const { signal } = target.controller;
+  target.range.collapse(false);
+  pendingInsertions.add(target);
+  $('create-mindmap-inline').hidden = true;
+  cancelledInsertion = null;
+  updateHistoryButtons();
+  const run = attachmentWriteQueue.then(async () => {
+    if (signal.aborted) return;
+    const cancelled = new Promise(resolve => signal.addEventListener('abort',() => resolve(null),{once:true}));
+    const ready = [];
+    let compressed = false, failure;
+    for (const entry of entries) {
+      if (signal.aborted) return;
+      if (entry.text) { ready.push(entry); continue; }
+      try {
+        const result = await Promise.race([filePayload(entry),cancelled]);
+        if (!result) return;
+        ready.push(result);
+        compressed ||= result.compressed;
+      } catch (error) { failure = error; }
+    }
+    if (ready.length && !signal.aborted) await storePayloads(ready, target);
+    if (signal.aborted) return;
+    if (failure) toast(t(failure.name === 'Error' ? failure.message : '附件保存失败'));
+    else if (compressed) toast(t('已插入压缩副本，原图不变'));
+  }).catch(error => { if (!signal.aborted) toast(failureText(error)); });
+  attachmentWriteQueue = run;
+  attachmentSaves.add(run);
+  progress.textContent = t('正在插入附件…');
+  progress.hidden = false;
+  run.finally(() => {
+    attachmentSaves.delete(run);
+    pendingInsertions.delete(target);
+    progress.hidden = !pendingInsertions.size;
+    if (!attachmentSaves.size && draftId && draftId === current && draftUntouched) $('create-mindmap-inline').hidden = false;
+    updateHistoryButtons();
+  });
+  return run;
 }
 function storeFile(file, kind) {
-  const save = insertFile(file, kind);
-  attachmentSaves.add(save);
-  save.finally(() => attachmentSaves.delete(save));
-  return save;
-}
-async function insertFile(file, kind) {
-  if (!file) return;
-  if (file.size > 5 * 1024 * 1024) { toast('单个文件不超过 5 MB'); return; }
-  const noteId = current;
-  try {
-    await storePayload({ kind, name: file.name || kind, mime: file.type || 'application/octet-stream', data: bytesToUrl(await readFileBytes(file)) }, noteId);
-  } catch (error) { toast(error.message || '附件保存失败'); }
+  return storeFiles([fileEntry(file, kind)]);
 }
 function outlineToSvg(items) {
   const escape = value => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -3551,6 +4009,7 @@ $('open-update').onclick = async () => {
 window.surgeHandleBack = () => {
   const modal = document.activeElement?.closest('dialog[open]') || [...document.querySelectorAll('dialog[open]')].at(-1);
   if (modal) {
+    if (modal.id === 'category-archive-dialog' && $('category-archive-confirm').disabled) return true;
     if (modal.id === 'record-dialog' && recorder?.state === 'recording') $('record-cancel').click();
     else if (modal.id === 'ai-dialog') $('ai-close').click();
     else if (modal.id === 'todo-dialog') requestTaskClose();
@@ -3564,18 +4023,20 @@ window.surgeHandleBack = () => {
   if (!$('settings-panel').hidden) { closeSettings(); return true; }
   if (!$('editor').hidden) {
     if (!$('background-strip').hidden || !$('more-menu').hidden) showEditorMenu();
+    else if (attachmentTarget) hideAttachmentActions();
     else $('back').click();
     return true;
   }
   if (selectMode) { exitSelection(); render(); return true; }
-  if (query) { clearSearch(); return true; }
-  if (tab !== 'notes') { setTab('notes'); return true; }
-  if (view === 'trash' || view === 'archived') { setView('all'); return true; }
   if (!$('category-panel').hidden) {
     if (categorySelectMode) { categorySelectMode = false; selectedCategories.clear(); renderCategoryPanel(allFolders()); }
     else closeCategoryPanel();
     return true;
   }
+  if (query) { clearSearch(); return true; }
+  if (tab !== 'notes') { setTab('notes'); return true; }
+  if (archiveFolder) { setView('archived'); return true; }
+  if (view === 'trash' || view === 'archived') { setView('all'); return true; }
   return false;
 };
 $('new-note').onclick = createForTab;
@@ -3701,11 +4162,15 @@ async function editSelection(field, value) {
   try {
     if (changes.length) {
       const before = changes.map(({ id }) => ({ id, fields: { [field]: notes.get(id)[field], updatedAt: notes.get(id).updatedAt } }));
-      const saved = await saveGroup(changes);
-      const expected = new Map([...saved].map(([id, note]) => [id, note.stamps]));
+      const undo = field === 'archived' && !value ? unarchiveUndo(archiveGroups,before) : before;
+      const saved = await saveGroup(changes, undo !== before ? {previewRevision:revision} : {});
+      const savedRevision = revision;
+      const expected = new Map(undo.map(({id}) => [id, (saved.get(id) || notes.get(id)).stamps]));
       const message = field === 'pinned' ? (value ? '已置顶' : '已取消置顶') :
         field === 'archived' ? (value ? '已归档' : '已取消归档') : value ? '已移至回收站' : '已恢复';
-      toast(t(message), '撤销', () => saveChanges(before, { expected }));
+      toast(t(message), '撤销', () => saveChanges(undo, {
+        expected, ...(undo !== before && {previewRevision:savedRevision})
+      }));
     }
     exitSelection(); render();
   } catch (error) { toast(failureText(error)); }
@@ -3747,11 +4212,35 @@ for (const id of ['edit-undo', 'edit-redo', 'show-format', 'hide-format']) {
 }
 $('edit-undo').onclick = () => undoEditor();
 $('edit-redo').onclick = () => redoEditor();
-$('show-format').onclick = () => { $('editor-toolbar').hidden = true; $('format-toolbar').hidden = false; };
+function updateFormatButtons() {
+  if ($('format-toolbar').hidden) return;
+  const range = editorRange();
+  const node = range.startContainer;
+  const block = (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest('p,div,li,h1,h2,h3,h4,h5,h6');
+  const list = block?.closest('ul,ol');
+  const active = {
+    unordered:list?.tagName === 'UL', ordered:list?.tagName === 'OL', quote:!!block?.closest('blockquote'),
+    bold:document.queryCommandState('bold'), italic:document.queryCommandState('italic'),
+    underline:document.queryCommandState('underline'), strike:document.queryCommandState('strikeThrough')
+  };
+  for (const button of $('format-toolbar').querySelectorAll('[data-format]')) {
+    const kind = button.dataset.format;
+    if (['indent','outdent','divider'].includes(kind)) continue;
+    const pressed = kind.startsWith('align-') ? kind === 'align-' + (block?.dataset.align || 'left') :
+      /^h[1-6]$/.test(kind) ? block?.tagName.toLowerCase() === kind : active[kind];
+    button.setAttribute('aria-pressed', String(!!pressed));
+  }
+}
+$('show-format').onclick = () => {
+  $('editor-toolbar').hidden = true;
+  $('format-toolbar').hidden = false;
+  $('format-scroll').scrollLeft = 0;
+  updateFormatButtons();
+};
 $('hide-format').onclick = () => { $('format-toolbar').hidden = true; $('editor-toolbar').hidden = false; };
 document.querySelectorAll('[data-format]').forEach(button => {
   button.addEventListener('pointerdown', event => event.preventDefault());
-  button.onclick = () => applyFormat(button.dataset.format);
+  button.onclick = () => { applyFormat(button.dataset.format); updateFormatButtons(); };
 });
 function showEditorMenu(id = null) {
   for (const [menu, trigger] of [['more-menu', 'more'], ['background-strip', 'background-button']]) {
@@ -3767,14 +4256,28 @@ function toggleEditorMenu(id, event) {
 $('editor').addEventListener('pointerdown', event => {
   if (!event.target.closest('#more, #more-menu, #background-button, #background-strip')) showEditorMenu();
 });
-$('editor').addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || event.isComposing) return;
+document.addEventListener('keydown', async event => {
+  if ($('editor').hidden || !current || event.defaultPrevented || event.isComposing || composingTitle || composingBody ||
+      event.keyCode === 229 || document.querySelector('dialog[open]')) return;
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's') {
+    event.preventDefault();
+    const id = current;
+    if (await editorReady(id) && id !== draftId) toast(t('已保存在本机'));
+    return;
+  }
+  if (event.key !== 'Escape' || event.target.closest('.attachment-caption-input')) return;
+  event.preventDefault();
   const trigger = $('editor').querySelector('.editor-top [aria-expanded="true"]');
   if (trigger) {
-    event.preventDefault();
     showEditorMenu();
     trigger.focus();
-  }
+  } else if (attachmentTarget) {
+    attachmentTarget.focus({preventScroll:true});
+    hideAttachmentActions();
+  } else if (!$('format-toolbar').hidden) {
+    $('hide-format').click();
+    focusRange();
+  } else closeEditor();
 });
 for (const [id, label] of backgrounds) {
   const button = document.createElement('button');
@@ -3806,26 +4309,32 @@ $('background-button').onclick = event => {
   }
   toggleEditorMenu('background-strip', event);
 };
-$('note-body').addEventListener('scroll', hideAttachmentActions);
+// Closing a soft keyboard expands the body and can clamp its scrollTop.
+// Keep the menu anchored through layout changes. Dismiss it on a user pan.
+for (const type of ['touchmove', 'wheel']) {
+  $('note-body').addEventListener(type, () => {
+    if (attachmentTarget) hideAttachmentActions();
+  }, { passive:true });
+}
+$('note-body').addEventListener('scroll', () => {
+  if (!attachmentTarget) return;
+  const view = $('note-body').getBoundingClientRect();
+  const photo = attachmentTarget.getBoundingClientRect();
+  if (photo.bottom <= view.top || photo.top >= view.bottom) hideAttachmentActions();
+  else positionAttachmentActions();
+});
 $('note-body').addEventListener('click', event => { if (!event.target.closest('.rich-attachment')) hideAttachmentActions(); });
 document.querySelectorAll('[data-attachment-action]').forEach(button => button.onclick = async () => {
   const card = attachmentTarget, payload = attachmentPayload;
   if (!card || !payload || !card.isConnected) return;
   const action = button.dataset.attachmentAction;
   if (action !== 'caption') {
-    const pending = card.querySelector('.attachment-caption-input');
-    if (pending) {
-      const caption = pending.value.trim();
-      pending.onblur = null;
-      try { if (pending.parentNode) pending.parentNode.removeChild(pending); } catch {}
-      if (caption !== (payload.caption || '')) {
-        payload.caption = caption;
-        await replaceAttachmentPayload(card, { ...payload });
-      }
-    }
+    card.querySelector('.attachment-caption-input')?.blur();
     await attachmentWriteQueue;
+    if (!card.isConnected || card.querySelector('.attachment-caption-input')) return;
   }
   hideAttachmentActions();
+  if (action === 'preview') { viewImage(card); return; }
   if (action === 'caption') {
     const existing = card.querySelector('.attachment-caption-input');
     if (existing) { existing.focus(); return; }
@@ -3845,9 +4354,7 @@ document.querySelectorAll('[data-attachment-action]').forEach(button => button.o
       const caption = input.value.trim();
       removeInput();
       if (caption !== (payload.caption || '')) {
-        replaceAttachmentPayload(card, { ...payload, caption }).then(() => {
-          payload.caption = caption;
-        }).catch(error => {
+        replaceAttachmentPayload(card, payload, { caption }).catch(error => {
           if (card.isConnected) {
             committed = false;
             card.append(input);
@@ -3860,9 +4367,16 @@ document.querySelectorAll('[data-attachment-action]').forEach(button => button.o
     };
     card.append(input);
     input.focus();
+    revealEditorCaret();
     input.onkeydown = event => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Enter') { event.preventDefault(); input.blur(); }
-      else if (event.key === 'Escape') { committed = true; removeInput(); }
+      else if (event.key === 'Escape') {
+        event.preventDefault();
+        committed = true;
+        removeInput();
+        card.focus({preventScroll:true});
+      }
     };
     input.onblur = commit;
   } else if (action === 'draw') openDrawingEditor(payload, card, current);
@@ -3870,8 +4384,10 @@ document.querySelectorAll('[data-attachment-action]').forEach(button => button.o
   else if (action === 'resize') {
     const sizes = [1, .75, .5];
     const next = sizes[(sizes.indexOf(payload.scale || 1) + 1) % sizes.length];
-    await replaceAttachmentPayload(card, { ...payload, scale: next });
-    toast(`大小 ${Math.round(next * 100)}%`);
+    try {
+      await replaceAttachmentPayload(card, payload, { scale:next });
+      if (!retryEdits.has(current)) toast(`大小 ${Math.round(next * 100)}%`);
+    } catch (error) { toast(failureText(error)); }
   } else if (action === 'copy') {
     beginHistoryMutation();
     let saving;
@@ -3897,7 +4413,7 @@ document.querySelectorAll('[data-attachment-action]').forEach(button => button.o
     await saving;
   }
 });
-$('trash-back').onclick = () => setView('all');
+$('trash-back').onclick = () => setView(archiveFolder ? 'archived' : 'all');
 $('mobile-folders').onclick = openCategoryPanel;
 $('mobile-settings').onclick = showSettings;
 $('layout-toggle').onclick = () => { layout = layout === 'list' ? 'grid' : 'list'; localStorage.setItem('surge-layout', layout); render(); };
@@ -3913,6 +4429,12 @@ $('category-select-toggle').onclick = () => {
   renderCategoryPanel(folders);
 };
 $('category-create').onclick = () => openFolderDialog();
+$('category-archives').onclick = () => setView('archived');
+$('category-archive').onclick = () => {
+  if (selectedCategories.size !== 1) return;
+  const [name] = selectedCategories;
+  openCategoryArchive(name, archiveGroups.has(name));
+};
 $('category-edit').onclick = () => { if (selectedCategories.size === 1) openFolderDialog('rename', [...selectedCategories][0]); };
 $('category-delete').onclick = async () => {
   const folders = [...selectedCategories];
@@ -4001,9 +4523,22 @@ const titleSizeObserver = new ResizeObserver(([entry]) => {
   }
 });
 titleSizeObserver.observe($('note-title'));
+function enterBody(event) {
+  if (composingTitle || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  const body = $('note-body');
+  const first = body.firstElementChild;
+  if (first?.matches('figure,hr,table')) {
+    const p = document.createElement('p');
+    body.prepend(p);
+    focusIn(p, true);
+  } else if (first?.matches('ol,ul') && first.firstElementChild) focusItemStart(first.firstElementChild);
+  else focusIn(first || body, true);
+  revealEditorCaret();
+}
 $('note-title').addEventListener('keydown', event => {
   if (handleHistoryKey(event)) return;
-  if (event.key === 'Enter' && !event.isComposing) event.preventDefault();
+  if (event.key === 'Enter') enterBody(event);
 });
 
 function applyMarkdownShortcut() {
@@ -4011,10 +4546,13 @@ function applyMarkdownShortcut() {
   if (!selection?.rangeCount || !selection.isCollapsed) return false;
   const caret = selection.getRangeAt(0);
   const anchor = caret.startContainer;
+  if (anchor.nodeType === Node.TEXT_NODE && !/[ \u00a0*~)`]/.test(anchor.data[caret.startOffset - 1] || '')) return false;
   const element = anchor.nodeType === Node.ELEMENT_NODE ? anchor : anchor.parentElement;
-  const block = element?.closest('p, div, li');
+  const block = element?.closest('p, div, li, h1, h2, h3, h4, h5, h6, td, th');
   const body = $('note-body');
-  if (!block || !body.contains(block)) return false;
+  if (!block || block === body || !body.contains(block) || element.closest('figure,pre,[contenteditable=false]')) return false;
+  // Never pair an inline delimiter across another block or embedded media.
+  if (block.querySelector('figure,table,p,div,blockquote,ul,ol,pre')) return false;
 
   // Map DOM positions to text offsets, treating soft line breaks as line boundaries.
   const points = [];
@@ -4068,7 +4606,10 @@ function applyMarkdownShortcut() {
       if (child.nodeType === Node.TEXT_NODE && !child.textContent) child.remove();
     }
     if (after.firstChild?.nodeName === 'BR') after.firstChild.remove();
-    if (block.lastChild?.nodeName === 'BR') block.lastChild.remove();
+    const previous = points[lineStart - 1];
+    if (previous?.[0].nodeType === Node.TEXT_NODE && previous[0].data[previous[1]] === '\n') {
+      previous[0].deleteData(previous[1], 1);
+    } else if (block.lastChild?.nodeName === 'BR') block.lastChild.remove();
     const replacement = document.createElement(list ? (/^\d/.test(list[1]) ? 'ol' : 'ul') : heading ? `h${heading[1].length}` : 'blockquote');
     if (list && replacement.tagName === 'OL') replacement.start = parseInt(list[1], 10);
     const target = list ? document.createElement('li') : quote ? document.createElement('p') : replacement;
@@ -4080,17 +4621,44 @@ function applyMarkdownShortcut() {
     focusIn(target, true);
     return true;
   }
-  if (block.matches('p, div') && block.parentElement === body && offset === text.length && lineStart === 0 && /(?:\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\))$/.test(prefix)) {
-    renderInlineMarkdown(prefix, block);
-    focusIn(block);
+  const token = /(?:(?<!\*)\*\*\*[^*]+\*\*\*|(?<!\*)\*\*[^*]+\*\*|(?<!\*)\*[^*]+\*|~~[^~]+~~|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\))$/.exec(prefix)?.[0];
+  if (token && points[offset - token.length] && !element.closest('code, a, figure')) {
+    const typing = typingCommands.filter(command => !document.queryCommandState(command));
+    const marker = document.createRange();
+    marker.setStart(...points[offset - token.length]);
+    marker.setEnd(caret.startContainer, caret.startOffset);
+    if (marker.cloneContents().querySelector('*')) return false;
+    const content = document.createDocumentFragment();
+    renderInlineMarkdown(token, content);
+    const last = content.lastChild;
+    if (!last || last.nodeType !== Node.ELEMENT_NODE) return false;
+    marker.deleteContents();
+    marker.insertNode(content);
+    marker.setStartAfter(last);
+    marker.collapse(true);
+    focusRange(marker);
+    // Chromium inherits the style to the left even when the caret has left
+    // the element. Keep subsequent typing in the original surrounding style.
+    for (const command of typing) if (document.queryCommandState(command)) document.execCommand(command);
     return true;
   }
   return false;
 }
-$('note-title').addEventListener('compositionstart', () => { composingTitle = true; });
-$('note-title').addEventListener('compositionend', event => { composingTitle = false; if (current) { if (draftId === current && event.target.value) { draftUntouched = false; $('create-mindmap-inline').hidden = true; } changeNote(current, 'title', event.target.value); pushEditorHistory(); } });
-$('note-body').addEventListener('compositionstart', () => { composingBody = true; });
-$('note-body').addEventListener('compositionend', () => { composingBody = false; if (draftId === current && $('note-body').textContent.trim()) { draftUntouched = false; $('create-mindmap-inline').hidden = true; } applyMarkdownShortcut(); saveEditorBody(); pushEditorHistory(); });
+$('note-title').addEventListener('compositionstart', () => { rememberSelection(); composingTitle = true; });
+$('note-title').addEventListener('compositionend', event => { composingTitle = false; saveTitle(event.target); });
+$('note-body').addEventListener('compositionstart', event => {
+  if (event.target.closest('.attachment-caption-input')) return;
+  rememberSelection();
+  composingBody = true;
+  updateBodyHint();
+});
+$('note-body').addEventListener('compositionend', event => {
+  if (event.target.closest('.attachment-caption-input')) return;
+  composingBody = false;
+  applyMarkdownShortcut();
+  saveEditorBody();
+  pushEditorHistory();
+});
 function removeHeadingAtStart(event) {
   if (composingBody || event.isComposing) return false;
   const selection = window.getSelection();
@@ -4131,7 +4699,11 @@ $('note-body').addEventListener('keydown', event => {
   else if (event.key === 'Backspace') handleStructuredEdit(event, 'backspace');
 });
 $('note-title').addEventListener('beforeinput', event => {
-  if (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo') return;
+  if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') return enterBody(event);
+  if (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo') {
+    if (!composingTitle && !event.isComposing) rememberSelection();
+    return;
+  }
   event.preventDefault();
   if (historyKeyHandled) return;
   runHistoryShortcut(event.inputType === 'historyRedo');
@@ -4143,69 +4715,25 @@ $('note-body').addEventListener('beforeinput', event => {
     if (historyKeyHandled) return;
     runHistoryShortcut(event.inputType === 'historyRedo');
   }
-  else if (event.inputType === 'insertParagraph') handleStructuredEdit(event, 'enter');
-  else if (event.inputType === 'deleteContentBackward' && !removeHeadingAtStart(event)) handleStructuredEdit(event, 'backspace');
+  else if (!composingBody && !event.isComposing) {
+    rememberSelection();
+    if (event.inputType === 'insertText' && insertChecklistLines(event,event.data)) return;
+    if (event.inputType === 'insertParagraph') handleStructuredEdit(event, 'enter');
+    else if (event.inputType === 'deleteContentBackward' && !removeHeadingAtStart(event)) handleStructuredEdit(event, 'backspace');
+  }
 });
 document.addEventListener('selectionchange', () => {
   const selection = window.getSelection();
-  if (selection.rangeCount && $('note-body').contains(selection.anchorNode)) bodyRange = selection.getRangeAt(0).cloneRange();
+  if (selection.rangeCount && $('note-body').contains(selection.anchorNode)) {
+    bodyRange = selection.getRangeAt(0).cloneRange();
+    updateFormatButtons();
+  }
 });
 $('note-body').addEventListener('change', event => {
   if (!event.target.matches('input[type="checkbox"]')) return;
   saveEditorBody();
   pushEditorHistory();
 });
-// Browsers otherwise paste or drop a raw <img> into the note. That image
-// cannot be resized and disappears as soon as the markdown is saved, so turn
-// clipboard and dropped files into encrypted attachments instead.
-const attachmentFiles = data => {
-  const fromItems = [...(data?.items || [])].filter(item => item.kind === 'file')
-    .map(item => item.getAsFile()).filter(Boolean);
-  return fromItems.length ? fromItems : [...(data?.files || [])].filter(Boolean);
-};
-const imageSourceFiles = data => {
-  const html = data?.getData?.('text/html') || '';
-  if (!html) return [];
-  const sources = [...new DOMParser().parseFromString(html, 'text/html').querySelectorAll('img')]
-    .map(image => image.getAttribute('src') || '').filter(source => /^(?:data:image\/|blob:)/.test(source));
-  return sources.map((source, index) => ({ source, index }));
-};
-async function storePastedImages(files, sources) {
-  for (const file of files) await storeFile(file, /^image\//.test(file.type) ? 'image' : 'file');
-  for (const { source, index } of sources) {
-    try {
-      const blob = await (await fetch(source)).blob();
-      await storeFile(new File([blob], `图片 ${index + 1}.png`, { type: blob.type || 'image/png' }), 'image');
-    } catch (error) { console.warn(error); }
-  }
-}
-function insertPlainTextAtCaret(text) {
-  if (!text) return;
-  const range = editorRange();
-  focusRange(range);
-  let inserted = false;
-  try { inserted = document.execCommand('insertText', false, text); } catch { inserted = false; }
-  if (!inserted) {
-    range.deleteContents();
-    const fragment = document.createDocumentFragment();
-    text.split(/\r?\n/).forEach((line, index) => {
-      if (index) fragment.append(document.createElement('br'));
-      if (line) fragment.append(document.createTextNode(line));
-    });
-    const last = fragment.lastChild;
-    range.insertNode(fragment);
-    const caret = document.createRange();
-    if (last?.nodeType === Node.TEXT_NODE) caret.setStart(last, last.length);
-    else if (last) caret.setStartAfter(last);
-    else caret.collapse(true);
-    caret.collapse(true);
-    focusRange(caret);
-  }
-  const selection = window.getSelection();
-  if (selection?.rangeCount && $('note-body').contains(selection.anchorNode)) bodyRange = selection.getRangeAt(0).cloneRange();
-  saveEditorBody();
-  pushEditorHistory();
-}
 function caretRangeFromPoint(x, y) {
   let range = null;
   if (document.caretRangeFromPoint) range = document.caretRangeFromPoint(x, y);
@@ -4219,15 +4747,15 @@ function caretRangeFromPoint(x, y) {
   }
   return range && $('note-body').contains(range.startContainer) ? range : null;
 }
-$('note-body').addEventListener('paste', event => {
-  if (event.target.closest('.attachment-caption-input')) return;
-  const files = attachmentFiles(event.clipboardData);
-  const sources = files.length ? [] : imageSourceFiles(event.clipboardData);
-  if (!files.length && !sources.length) return;
+$('editor').addEventListener('paste', event => {
+  if (!event.target.closest('#note-title, #note-body') || event.target.closest('.attachment-caption-input')) return;
+  const entries = transferEntries(event.clipboardData);
+  if (!entries.length) {
+    if (event.target.closest('#note-body')) insertChecklistLines(event,event.clipboardData?.getData('text/plain'));
+    return;
+  }
   event.preventDefault();
-  const text = event.clipboardData?.getData('text/plain') || '';
-  if (text) insertPlainTextAtCaret(text);
-  storePastedImages(files, sources);
+  storeFiles(entries);
 });
 $('editor').addEventListener('dragover', event => {
   const types = [...(event.dataTransfer?.types || [])];
@@ -4236,27 +4764,35 @@ $('editor').addEventListener('dragover', event => {
   event.dataTransfer.dropEffect = 'copy';
 });
 $('editor').addEventListener('drop', event => {
-  const files = attachmentFiles(event.dataTransfer);
-  const sources = files.length ? [] : imageSourceFiles(event.dataTransfer);
-  if (!files.length && !sources.length) return;
-  event.preventDefault();
-  const dropRange = caretRangeFromPoint(event.clientX, event.clientY);
-  if (dropRange) {
-    focusRange(dropRange);
-    bodyRange = dropRange.cloneRange();
+  const entries = transferEntries(event.dataTransfer);
+  const range = caretRangeFromPoint(event.clientX, event.clientY) || editorRange();
+  if (!entries.length) {
+    const text = event.dataTransfer?.getData('text/plain');
+    if (!text || !event.dataTransfer.getData('text/html') || !event.target.closest('#note-body')) return;
+    event.preventDefault();
+    focusRange(range);
+    if (!insertChecklistLines(event,text)) document.execCommand('insertText',false,text);
+    return;
   }
-  storePastedImages(files, sources);
+  event.preventDefault();
+  storeFiles(entries, { noteId:current, range });
 });
 // Never let a stray file drop replace the app with the dropped document.
 window.addEventListener('dragover', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault(); });
 window.addEventListener('drop', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault(); });
-$('note-title').oninput = event => { if (!composingTitle && /[\r\n]/.test(event.target.value)) event.target.value = event.target.value.replace(/[\r\n]+/g, ' '); resizeNoteTitle(); if (current && !composingTitle) { if (draftId === current && event.target.value) { draftUntouched = false; $('create-mindmap-inline').hidden = true; } changeNote(current, 'title', event.target.value); pushEditorHistory(); } };
+function saveTitle(input) {
+  if (!composingTitle && /[\r\n]/.test(input.value)) input.value = input.value.replace(/[\r\n]+/g, ' ');
+  resizeNoteTitle();
+  if (!current || composingTitle) return;
+  changeNote(current, 'title', input.value);
+  pushEditorHistory();
+}
+$('note-title').oninput = event => saveTitle(event.target);
 $('note-body').oninput = event => {
-  if (!current || composingBody || event?.target?.closest?.('.attachment-caption-input')) return;
-  if (draftId === current && $('note-body').textContent.trim()) { draftUntouched = false; $('create-mindmap-inline').hidden = true; }
+  if (!current || composingBody || event.isComposing || event.target.closest('.attachment-caption-input')) return;
   applyMarkdownShortcut();
   saveEditorBody();
-  pushEditorHistory();
+  if (!historyMutationDepth) pushEditorHistory();
 };
 $('note-folder').onclick = openNoteFolderDialog;
 $('note-folder-close').onclick = () => $('note-folder-dialog').close();
@@ -4289,16 +4825,21 @@ $('sync-now').onclick = sync;
 $('settings').onclick = showSettings;
 for (const input of ['image', 'camera', 'file', 'audio']) {
   const picker = $('pick-' + input);
-  picker.onchange = async () => {
-    const file = picker.files?.[0];
-    picker.value = '';
-    if (file) await storeFile(file, input);
+  picker.onclick = () => { picker.value = ''; };
+  picker.onchange = () => {
+    const entries = Array.from(picker.files || [], file => fileEntry(file, input));
+    const pending = storeFiles(entries, pickerTarget || insertionTarget());
+    pickerTarget = null;
+    // Clearing the input before reading the file can release a picker URI.
+    pending?.finally(() => { if (picker.files[0] === entries[0]?.file) picker.value = ''; });
   };
+  picker.oncancel = () => { pickerTarget = null; };
 }
 document.querySelectorAll('[data-insert]').forEach(button => {
   button.addEventListener('pointerdown', event => event.preventDefault());
   button.onclick = () => {
     const action = button.dataset.insert;
+    if (['image','file','audio'].includes(action)) pickerTarget = insertionTarget();
     if (['image', 'drawing', 'mindmap'].includes(action)) document.activeElement?.blur();
     if (action === 'text') focusRange();
     else if (action === 'task') insertTask();
@@ -4312,7 +4853,7 @@ document.querySelectorAll('[data-insert]').forEach(button => {
 });
 $('image-from-album').onclick = () => { $('image-source-dialog').close(); $('pick-image').click(); };
 $('image-from-camera').onclick = () => { $('image-source-dialog').close(); $('pick-camera').click(); };
-$('image-source-cancel').onclick = () => $('image-source-dialog').close();
+$('image-source-cancel').onclick = () => { pickerTarget = null; $('image-source-dialog').close(); };
 $('mindmap-cancel').onclick = closeMindmapEditor;
 $('mindmap-more').onclick = () => $('mindmap-more-menu').hidden = !$('mindmap-more-menu').hidden;
 $('mindmap-history-note').onclick = showHistory;

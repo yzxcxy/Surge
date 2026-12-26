@@ -174,6 +174,13 @@ html[data-theme] .main :is(.note-card, .todo-card, .memo-card):hover { border-co
 .note-card .pin { position: absolute; top: 19px; right: 20px; color: var(--amber-ink); }
 .note-card.pinned h3 { padding-right: 23px; }
 .note-card .pin .glyph { height: 18px; width: 18px; fill: var(--solid); }
+.card-photo { display: grid; place-items: center; flex: none; width: 100%; height: 96px; margin-bottom: 12px; border-radius: 12px; overflow: hidden; background: var(--tint); color: var(--muted); pointer-events: none; }
+.card-photo canvas { width: 100%; height: 100%; object-fit: cover; }
+.card-photo .glyph { width: 24px; height: 24px; }
+.note-grid.list .note-card.has-photo { padding-right: 105px; }
+.note-grid.list .card-photo { position: absolute; top: 50%; right: 18px; transform: translateY(-50%); width: 72px; height: 72px; margin: 0; }
+.note-grid.list .has-photo .pin { right: 105px; }
+.note-grid:not(.list) .has-photo .pin { display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: var(--sheet); }
 .note-card .link-count, .note-card .note-tag { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .note-card .note-tag { margin-left: auto; }
 .note-card .note-tag span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -337,6 +344,9 @@ html[data-theme] .todo-sheet { min-height: 0; padding: 0; background: var(--shee
 .source-box strong { color: var(--accent); font-weight: 600; margin-right: 8px; }
 .source-box span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 #toast { display: flex; align-items: center; justify-content: space-between; width: max-content; max-width: calc(100vw - 28px); gap: 18px; bottom: 30px; border-radius: 13px; background: #22304a; padding: 9px 17px; font-size: 14px; box-shadow: 0 6px 24px #22324e2c; min-height: 44px; }
+#editor:not([hidden]) ~ #toast { bottom: calc(96px + var(--bottom-bar)); }
+#editor.keyboard-open:not([hidden]) ~ #toast { bottom: auto; top: calc(50px + var(--safe-top)); }
+#toast:not(:has(button)) { pointer-events: none; }
 #toast button { font-size: 14px; color: #ffda82; background: none; border: 0; padding: 5px 0; white-space: nowrap; }
 #toast button:hover { text-decoration: underline; }
 html[data-theme=dark] #toast { border: 1px solid var(--accent); }

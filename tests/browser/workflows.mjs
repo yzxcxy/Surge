@@ -28,6 +28,8 @@ export async function testCards(page) {
     ['明确的标题', '保留正文第一行\n还有后续'],
     ['', 'A | B\n--- 不是表格'],
     ['', 'https://example.com/' + 'a'.repeat(200)],
+    ['旅行纪要', '## 湖东的清晨\n\n看日出'],
+    ['', '![云.png](surge-blob:' + crypto.randomUUID() + ')\n\n![海.png](surge-blob:' + crypto.randomUUID() + ')'],
   ];
   await page.evaluate(async rows => {
     const { openDb, getMeta, putOps } = await import('/db.mjs');
@@ -45,12 +47,15 @@ export async function testCards(page) {
   const before = await snapshot(page);
   const cards = page.locator('#notes .note-card');
   assert.deepEqual(await cards.locator('h3').allTextContents(),
-    ['读书会提纲','今天','场地安排','明确的标题','A | B',rows[5][1]]);
+    ['读书会提纲','今天','场地安排','明确的标题','A | B',rows[5][1],'旅行纪要','图片笔记']);
   assert.equal(await cards.nth(0).locator('p').textContent(), '先聊昨天读到的章节。');
   assert.ok(!await cards.nth(1).locator('p').isVisible());
   assert.equal(await cards.nth(2).locator('p').textContent(),'项目 · 内容\n门牌 · 三楼|露台');
   assert.equal(await cards.nth(3).locator('p').textContent(), rows[3][1]);
   assert.equal(await cards.nth(4).locator('p').textContent(), '--- 不是表格');
+  assert.equal(await cards.nth(6).locator('p').textContent(),'湖东的清晨\n看日出');
+  assert.equal(await cards.nth(7).locator('p').textContent(),'2 张图片');
+  assert.ok(await cards.nth(7).locator('.card-photo svg').isVisible());
   await page.setViewportSize({width:320, height:700});
   await assertWidth(page);
   await page.click('#layout-toggle');

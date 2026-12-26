@@ -86,9 +86,15 @@ try {
   await run('legacy', testLegacy);
   await run('cards', async page => (await import('./workflows.mjs')).testCards(page));
   await run('categories', async page => (await import('./integrity.mjs')).testCategoryIntegrity(page));
+  await run('category-archive', async page => (await import('./category-archive.mjs')).testCategoryArchive(page));
+  await run('archive-mobile', async page => (await import('./category-archive.mjs')).testMobileArchive(page), {mobile:true,native:true});
   await run('parallel', async page => (await import('./integrity.mjs')).testParallelEdits(page));
   await run('metadata', async page => (await import('./integrity.mjs')).testLocalState(page));
   await run('roundtrip', async page => (await import('./editor.mjs')).testEditorRoundtrip(page));
+  await run('typing', async page => (await import('./typing.mjs')).testTyping(page));
+  await run('typing-mobile', async page => (await import('./typing.mjs')).testMobileTyping(page), {native:true,mobile:true});
+  await run('attachments', async page => (await import('./attachments.mjs')).testAttachments(page));
+  await run('photo-mobile', async page => (await import('./attachments.mjs')).testMobilePhoto(page), {native:true,mobile:true});
   await run('focus', testFocus);
   await run('focus-panel', async page => (await import('./focus-panel.mjs')).testFocusPanel(page));
   await run('workflow', testWorkflows);

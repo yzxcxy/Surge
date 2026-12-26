@@ -4,7 +4,7 @@ async function load(page) {
   await page.reload();
   await page.locator('#app').waitFor();
 }
-async function read(page) {
+export async function read(page) {
   return page.evaluate(async () => {
     const { openDb, allOps, getMeta } = await import('/db.mjs');
     const { materialize } = await import('/core.mjs');

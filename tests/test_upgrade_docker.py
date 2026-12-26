@@ -20,7 +20,7 @@ class UpgradeTests(unittest.TestCase):
         old = {
             'Id': 'old-id', 'Name': '/surge', 'Image': 'previous-image',
             'State': {'Running': True},
-            'Config': {'Env': ['SURGE_TOKEN=test-token'], 'Labels': {}},
+            'Config': {'Env': ['SURGE_TOKEN=test-token'], 'Labels': {}, 'WorkingDir': '/surge-old'},
             'HostConfig': {'RestartPolicy': {'Name': 'unless-stopped'}, 'Binds': ['surge_data:/data']},
             'Mounts': [{'Destination': '/data', 'Source': '/volumes/surge_data', 'Name': 'surge_data', 'Type': 'volume', 'RW': True}],
         }
@@ -52,6 +52,7 @@ class UpgradeTests(unittest.TestCase):
 
         def create(name, config):
             self.assertEqual(config['Image'], upgrade.IMAGE)
+            self.assertEqual(config['WorkingDir'], '/app')
             self.assertEqual(config['HostConfig']['RestartPolicy']['Name'], 'unless-stopped')
             if failure == 'create':
                 raise RuntimeError('create failed')

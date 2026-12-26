@@ -1,4 +1,7 @@
 node_modules
+.env
+.env.*
+.surge-nas.json
 android
 obsidian/node_modules
 obsidian/main.js

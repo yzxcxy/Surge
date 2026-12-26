@@ -2,11 +2,18 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-  <meta name="theme-color" content="#f7f7f7"><meta name="description" content="Surge 笔记">
-  <link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/png" href="/icon-192.png"><link rel="stylesheet" href="/style.css">
+  <meta name="theme-color" content="#e6effb"><meta name="description" content="Surge 笔记">
+  <link rel="manifest" href="/manifest.webmanifest"><link rel="icon" type="image/png" href="/icon-192.png"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css">
   <title>Surge 笔记</title>
 </head>
 <body>
+  <div id="load-failure" class="setup-screen" role="alert" hidden>
+    <div class="setup-card">
+      <h1>暂时无法打开笔记</h1>
+      <p>请保留本机数据，不要卸载应用或清除站点数据。检查可用空间、存储权限和备份后再试。</p>
+      <button id="load-retry" class="primary">重新打开</button>
+    </div>
+  </div>
   <div id="setup" class="setup-screen" hidden>
     <div class="setup-card">
       <h1>打开旧笔记</h1><p>输入一次旧口令，完成迁移</p>
@@ -17,84 +24,170 @@
   </div>
   <div id="app" class="app" hidden>
     <aside class="sidebar">
-      <div class="logo"><b>Surge</b></div>
-      <div class="side-section">笔记</div>
-      <button class="nav active" data-view="all">▤ <span>全部笔记</span></button>
-      <button class="nav" data-tab="memos"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg><span>随笔</span></button>
-      <div class="side-section folder-head">分类 <button id="add-folder" title="新建分类" aria-label="新建分类">＋</button></div>
+      <div class="logo"><img src="/icon-192.png" alt="" width="38" height="38"><b>Surge</b></div>
+      <nav class="collections" aria-label="内容类型">
+        <button class="nav active" data-view="all" data-icon="note"><span>全部笔记</span><small id="notes-total"></small></button>
+        <button class="nav" data-tab="memos" data-icon="inbox"><span>随笔</span><small id="inbox-total" title="待整理"></small></button>
+        <button class="nav" data-tab="todos" data-icon="todo"><span>待办</span><small id="tasks-total" title="未完成"></small></button>
+      </nav>
+      <div class="side-section folder-head">分类 <button id="add-folder" data-icon="plus" title="新建分类" aria-label="新建分类"></button></div>
       <div id="folders"></div>
-      <div class="sidebar-bottom"><span id="sync-dot"></span><span id="sync-label">离线可用</span><button id="settings" title="连接设置">⚙</button></div>
+      <nav class="library" aria-label="整理">
+        <button class="nav" data-view="archived" data-icon="archive"><span>归档</span></button>
+        <button class="nav" data-view="trash" data-icon="trash"><span>回收站</span></button>
+      </nav>
+      <div class="sidebar-bottom"><span id="sync-dot"></span><span id="sync-label">离线可用</span><button id="settings" data-icon="settings" title="设置" aria-label="设置"></button></div>
     </aside>
     <main class="main">
-      <header class="topbar"><span id="breadcrumbs">笔记</span><div class="desktop-actions"><button id="sync-now" title="立即同步" aria-label="立即同步">↻</button></div><div class="mobile-actions"><button id="mobile-folders" title="分类" aria-label="分类" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1.5M3 9.5h18v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button><button id="mobile-settings" title="设置" aria-label="设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 8.5 5v10L12 22l-8.5-5V7z"/><circle cx="12" cy="12" r="3"/></svg></button></div></header>
+      <header class="topbar">
+        <span id="breadcrumbs" data-icon="sunrise"><time id="today-label"></time></span>
+        <div class="toolbar">
+          <label class="search" data-icon="search"><input id="search" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="搜索笔记" aria-label="搜索笔记"><kbd>/</kbd></label>
+          <button id="layout-toggle" title="切换列表和宫格" aria-label="切换列表和宫格" aria-pressed="false"></button>
+        </div>
+        <div class="desktop-actions"><button id="sync-now" data-icon="sync" title="立即同步" aria-label="立即同步"></button></div>
+        <div class="mobile-actions"><button id="mobile-folders" data-icon="folder" title="分类" aria-label="分类" aria-expanded="false"></button><button id="mobile-settings" data-icon="settings" title="设置" aria-label="设置"></button></div>
+      </header>
       <div class="content">
-        <div class="hero"><div class="hero-heading"><button id="trash-back" aria-label="返回笔记" hidden>←</button><div><h1 id="view-title">笔记</h1><p id="count">0 条笔记</p></div></div><div class="hero-actions"><button id="clear-trash" class="text-button" hidden>清空回收站</button><button id="new-note" class="primary">新建笔记</button></div></div>
-        <div class="toolbar"><label class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg><input id="search" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" placeholder="搜索笔记" aria-label="搜索笔记"></label><button id="layout-toggle" title="切换列表和宫格" aria-label="切换列表和宫格" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></button></div>
+        <div class="hero">
+          <div class="hero-heading"><button id="trash-back" data-icon="prev" aria-label="返回笔记" hidden></button><div><h1 id="view-title">笔记</h1><p id="count"></p></div></div>
+          <div class="hero-actions"><button id="clear-trash" class="text-button" hidden>清空回收站</button><button id="new-note" class="primary" data-icon="plus"><span id="create-label">新建笔记</span></button></div>
+        </div>
+        <div id="preview-status" hidden>
+          <details>
+            <summary>当前使用离线预览</summary>
+            <p>仍可在本机记录。要查看最新界面，请在项目目录运行 npm run web，保存输入后刷新此页。请勿清除站点数据。</p>
+          </details>
+          <button type="button" class="quiet-action">检查连接</button>
+          <p role="status"></p>
+        </div>
+        <p id="local-warning" class="error" role="alert" hidden>本机附加数据无法读取，请保留数据并检查备份。</p>
+        <div id="sync-warning" role="status" hidden></div>
+        <section id="focus-bar" hidden>
+          <time id="focus-time" role="timer"></time>
+          <div><small id="focus-status" role="status"></small><button id="focus-title" data-user-content></button></div>
+          <button id="focus-toggle" class="quiet-action"></button>
+          <button id="focus-stop" class="icon-button" data-icon="close" aria-label="关闭计时"></button>
+        </section>
+        <section id="capture" class="memo-composer" hidden>
+          <div class="capture-line">
+            <span data-icon="feather" class="capture-pen"></span>
+            <textarea id="memo-input" rows="1" placeholder="记下一个想法…" aria-label="随笔内容"></textarea>
+            <div class="capture-actions">
+              <button id="memo-plan" type="button" hidden>存下并安排</button>
+              <button id="memo-submit" class="primary" disabled><span>存为随笔</span></button>
+            </div>
+          </div>
+          <div class="memo-composer-footer"><span id="draft-status" role="status"></span><span class="memo-hint">Ctrl / ⌘ + Enter 保存</span></div>
+        </section>
+        <div id="brief" hidden></div>
+        <div id="other-results" hidden></div>
         <div id="category-strip" class="category-strip" aria-label="分类筛选"></div>
+        <div id="filters" class="choice-row" role="group" aria-label="筛选" hidden></div>
+        <section id="week" class="week" aria-label="周计划" hidden></section>
         <div id="notes" class="note-grid"></div>
         <div id="todos" class="todo-list" hidden></div>
-        <div id="memos" class="memo-view" hidden>
-          <section class="memo-composer">
-            <textarea id="memo-input" rows="3" placeholder="记录此刻的想法…" aria-label="随笔内容"></textarea>
-            <div class="memo-composer-footer"><span class="memo-hint">Ctrl / ⌘ + Enter 发布</span><button id="memo-submit" class="primary" disabled>发布</button></div>
-          </section>
-          <div id="memo-list" class="memo-list"></div>
-        </div>
-        <div id="empty" class="empty" hidden>还没有笔记</div>
+        <div id="memos" class="memo-view" hidden><div id="memo-list" class="memo-list"></div></div>
+        <div id="empty" class="empty" hidden></div>
+        <template id="first-note-art">
+          <svg class="first-note-art" viewBox="0 0 168 100" aria-hidden="true" focusable="false" fill="none" stroke-linejoin="round" stroke-linecap="round">
+            <ellipse cx="84" cy="90" rx="56" ry="4" fill="currentColor" opacity=".09"/>
+            <circle cx="114" cy="31" r="21" fill="var(--solid)"/>
+            <g stroke="var(--amber-ink)" stroke-width="1.8"><path d="m138 13 4-3m-2 15 6-1m-7 13 4 2"/><path d="m29 29 4-6 2 7 6 4-7 2-4 6-2-7-6-4z" fill="var(--warm-wash)"/></g>
+            <g transform="rotate(8 87 54)" stroke="currentColor" stroke-width="2">
+              <rect x="64" y="24" width="56" height="59" rx="8" fill="var(--active)"/>
+            </g>
+            <g transform="rotate(-8 76 52)" stroke="currentColor" stroke-width="2">
+              <path d="M47 26a9 9 0 0 1 9-9h41a9 9 0 0 1 9 9v43L91 84H56a9 9 0 0 1-9-9Z" fill="var(--sheet)"/>
+              <path d="M91 84v-8a7 7 0 0 1 7-7h8" fill="var(--tint)"/>
+              <path d="M60 35h28M60 45h33M60 55h17" stroke-width="3" opacity=".7"/>
+            </g>
+            <g transform="rotate(35 117 60)" stroke="currentColor" stroke-width="2">
+              <path d="M111 34a6 6 0 0 1 12 0v43l-6 12-6-12Z" fill="var(--solid)"/>
+              <path d="M111 77h12l-6 12Z" fill="var(--sheet)"/><path d="M111 40h12m-6 45v4"/>
+            </g>
+          </svg>
+        </template>
       </div>
-      <button id="fab" aria-label="新建笔记">＋</button>
-      <div id="batch-bar" class="batch-bar" hidden><button id="batch-cancel" aria-label="取消选择">×</button><span id="batch-count">已选 0 项</span><button id="batch-pin" aria-label="置顶" title="置顶"><svg viewBox="0 0 24 24"><path d="M8 3h8l-1 6 3 3v2H6v-2l3-3-1-6Zm4 11v7"/></svg></button><button id="batch-move" aria-label="移动到" title="移动到"><svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3zM14 5h7v4"/></svg></button><button id="batch-archive" aria-label="归档" title="归档"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v4H3zM5 8v11h14V8M9 12h6"/></svg></button><button id="batch-restore" aria-label="恢复" title="恢复" hidden>↶</button><button id="batch-delete" aria-label="删除" title="删除"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v6m4-6v6"/></svg></button></div>
-      <nav id="tabbar" class="tabbar" aria-label="内容类型"><button data-tab="notes" class="active"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg><span>笔记</span></button><button data-tab="memos"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg><span>随笔</span></button><button data-tab="todos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="m8 9 1.5 1.5L12 8M14 9h3M8 16h9"/></svg><span>待办</span></button></nav>
+      <button id="fab" aria-label="新建笔记" data-icon="plus"></button>
+      <div id="batch-bar" class="batch-bar" hidden><button id="batch-cancel" aria-label="取消选择" data-icon="close"></button><span id="batch-count">已选 0 项</span><button id="batch-pin" aria-label="置顶" title="置顶" data-icon="pin"></button><button id="batch-move" aria-label="移动到" title="移动到" data-icon="folder"></button><button id="batch-archive" aria-label="归档" title="归档" data-icon="archive"></button><button id="batch-restore" aria-label="恢复" title="恢复" hidden data-icon="undo"></button><button id="batch-delete" aria-label="删除" title="删除" data-icon="trash"></button></div>
+      <nav id="tabbar" class="tabbar" aria-label="内容类型">
+        <button data-tab="notes" class="active" data-icon="note"><span>笔记</span></button>
+        <button data-tab="memos" data-icon="inbox"><span>随笔</span></button>
+        <button data-tab="todos" data-icon="todo"><span>待办</span></button>
+      </nav>
     </main>
     <section id="category-panel" class="category-panel" aria-label="分类" hidden>
-      <header><button id="category-back" aria-label="返回笔记">←</button><h2 id="category-title">分类</h2><button id="category-select-toggle" aria-label="选择分类" title="选择分类"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13"/></svg></button></header>
-      <div class="category-panel-content"><div id="category-list" class="category-list"></div><button id="category-create" class="category-create"><span aria-hidden="true">⊕</span>新建分类</button></div>
-      <footer id="category-batch-bar" hidden><button id="category-pin"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8l-1 6 3 3v2H6v-2l3-3-1-6Zm4 11v7"/></svg><span id="category-pin-label">置顶</span></button><button id="category-delete"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13"/></svg><span>删除</span></button><button id="category-edit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 20 4-1 11-11-3-3L5 16zM14 7l3 3"/></svg><span>编辑</span></button></footer>
+      <header><button id="category-back" aria-label="返回笔记" data-icon="back"></button><h2 id="category-title">分类</h2><button id="category-select-toggle" aria-label="选择分类" title="选择分类" data-icon="checklist"></button></header>
+      <div class="category-panel-content"><div id="category-list" class="category-list"></div><button id="category-create" class="category-create"><span data-icon="plus" aria-hidden="true"></span>新建分类</button></div>
+      <footer id="category-batch-bar" hidden><button id="category-pin" data-icon="pin"><span id="category-pin-label">置顶</span></button><button id="category-delete" data-icon="trash"><span>删除</span></button><button id="category-edit" data-icon="memo"><span>编辑</span></button></footer>
     </section>
     <section id="editor" class="editor" hidden>
-      <div class="editor-top"><button id="back" title="返回" aria-label="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4-8 8 8 8M4 12h17"/></svg></button><span id="save-state" class="sr-only" aria-live="polite">已保存在本机</span><div class="editor-top-actions"><button id="background-button" title="笔记背景" aria-label="笔记背景"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v12H4zM12 2v2M12 16v5m-5 1 2-6m8 6-2-6M7 13l3-3 2 2 2-2 3 3"/></svg></button><button id="more" title="更多操作" aria-label="更多操作"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg></button></div></div>
-      <div class="editor-meta"><button id="note-folder" class="folder-chip" type="button" aria-label="分类" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1.5M3 9.5h18v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span id="note-folder-label"></span><svg class="folder-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button><textarea id="note-title" rows="1" placeholder="标题" aria-label="标题"></textarea><div id="edit-date"></div></div>
-      <div class="editor-body-wrap"><button id="create-mindmap-inline" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="4" cy="12" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M6 12h7V5h4m-4 7v7h4"/></svg>创建思维笔记</button><div id="note-body" contenteditable="true" role="textbox" aria-multiline="true" aria-label="内容" data-placeholder="开始记录…"></div></div>
+      <div class="editor-top"><button id="back" title="返回" aria-label="返回" data-icon="back"></button><button id="focus-mini" type="button" hidden></button><button id="retry-save" hidden>保存失败，点击重试</button><span id="save-state" class="sr-only" aria-live="polite">已保存在本机</span><div class="editor-top-actions"><button id="note-to-task" data-icon="todo" title="转为待办" aria-label="转为待办"></button><button id="background-button" aria-expanded="false" aria-controls="background-strip" title="笔记背景" aria-label="笔记背景" data-icon="layers"></button><button id="more" aria-expanded="false" aria-controls="more-menu" title="更多操作" aria-label="更多操作" data-icon="more"></button></div></div>
+      <div class="editor-meta"><button id="note-folder" class="folder-chip" type="button" aria-label="分类" aria-haspopup="dialog" data-icon="folder"><span id="note-folder-label"></span><svg class="folder-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button><textarea id="note-title" rows="1" placeholder="标题" aria-label="标题"></textarea><div id="edit-date"></div><div id="note-links" class="source-links" hidden></div></div>
+      <div class="editor-body-wrap"><button id="create-mindmap-inline" type="button" hidden data-icon="mindmap">创建思维笔记</button><div id="note-body" contenteditable="true" role="textbox" aria-multiline="true" aria-label="内容" data-placeholder="开始记录…"></div></div>
       <div id="editor-toolbar" class="editor-toolbar" aria-label="插入内容">
-        <button data-insert="image" aria-label="图片" title="图片"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="3.5" width="19" height="17" rx="2.5"/><circle cx="8" cy="9" r="1.5"/><path d="m3 18 6-6 3.5 3.5 3-3L21 18"/></svg></button>
-        <button data-insert="audio" aria-label="录音" title="录音"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10v4m4-7v10m4-14v18m4-15v12m4-9v6m4-4v2"/></svg></button>
-        <button data-insert="drawing" aria-label="绘图" title="绘图"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17c3-7 6-11 8-10 2 1-4 10-2 11 2 1 6-5 8-4 2 1-1 6 4 7"/></svg></button>
-        <button data-insert="mindmap" aria-label="思维导图" title="思维导图"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="9" width="6" height="6" rx="1"/><rect x="16" y="3" width="6" height="6" rx="1"/><rect x="16" y="15" width="6" height="6" rx="1"/><path d="M8 12h4m0 0V6h4m-4 6v6h4"/></svg></button>
-        <button data-insert="file" aria-label="附件" title="附件"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 13 7-7a3 3 0 0 1 4 4L9 20a5 5 0 0 1-7-7l9-9"/></svg></button>
-        <button data-insert="task" aria-label="待办" title="待办"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m7.5 12 3 3 6-6"/></svg></button>
+        <button data-insert="image" aria-label="图片" title="图片" data-icon="image"></button>
+        <button data-insert="audio" aria-label="录音" title="录音" data-icon="audio"></button>
+        <button data-insert="drawing" aria-label="绘图" title="绘图" data-icon="drawing"></button>
+        <button data-insert="mindmap" aria-label="思维导图" title="思维导图" data-icon="mindmap"></button>
+        <button data-insert="file" aria-label="附件" title="附件" data-icon="paperclip"></button>
+        <button data-insert="task" aria-label="待办" title="待办" data-icon="todo"></button>
         <button id="show-format" aria-label="文字格式" title="文字格式">T</button>
       </div>
-      <div id="format-toolbar" class="editor-toolbar format-toolbar" aria-label="文字格式" hidden><button id="edit-undo" title="撤销" aria-label="撤销" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 8-5 5 5 5M4 13h10a6 6 0 0 1 6 6"/></svg></button><button id="edit-redo" title="前进" aria-label="前进" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 8 5 5-5 5m5-5H10a6 6 0 0 0-6 6"/></svg></button><button data-format="h1" aria-label="一级标题" title="一级标题">H1</button><button data-format="h2" aria-label="二级标题" title="二级标题">H2</button><button data-format="h3" aria-label="三级标题" title="三级标题">H3</button><button data-format="bold" aria-label="粗体" title="粗体"><b>B</b></button><button data-format="italic" aria-label="斜体" title="斜体"><i>I</i></button><button data-format="underline" aria-label="下划线" title="下划线"><u>U</u></button><button data-format="strike" aria-label="删除线" title="删除线"><s>S</s></button><button data-format="unordered" aria-label="无序列表" title="无序列表"><svg viewBox="0 0 24 24"><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/><path d="M9 6h12M9 12h12M9 18h12"/></svg></button><button data-format="ordered" aria-label="序号列表" title="序号列表"><svg viewBox="0 0 24 24"><path d="M3 5h2v5M2 10h4M2 15c0-2 4-2 4 0 0 1-4 2-4 4h4M10 6h11M10 12h11M10 18h11"/></svg></button><button data-format="outdent" aria-label="减少缩进" title="减少缩进"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 18h16M10 12h10M7 9 4 12l3 3"/></svg></button><button data-format="indent" aria-label="增加缩进" title="增加缩进"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 18h16M10 12h10M4 9l3 3-3 3"/></svg></button><button data-format="quote" aria-label="引用" title="引用"><svg viewBox="0 0 24 24"><path d="M4 11c0-3 2-5 5-5v3c-1 0-2 1-2 2h3v7H4zm10 0c0-3 2-5 5-5v3c-1 0-2 1-2 2h3v7h-6z"/></svg></button><button data-format="divider" aria-label="分割线" title="分割线"><svg viewBox="0 0 24 24"><path d="M3 12h18"/></svg></button><button data-format="align-left" aria-label="左对齐" title="左对齐"><svg viewBox="0 0 24 24"><path d="M3 5h18M3 9h12M3 13h18M3 17h12"/></svg></button><button data-format="align-center" aria-label="居中对齐" title="居中对齐"><svg viewBox="0 0 24 24"><path d="M3 5h18M6 9h12M3 13h18M6 17h12"/></svg></button><button data-format="align-right" aria-label="右对齐" title="右对齐"><svg viewBox="0 0 24 24"><path d="M3 5h18M9 9h12M3 13h18M9 17h12"/></svg></button><button data-insert="table" aria-label="表格" title="表格"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 10v10"/></svg></button><button id="hide-format" aria-label="返回插入工具" title="返回插入工具">×</button></div>
-      <div id="background-strip" class="background-strip" aria-label="选择笔记背景" hidden></div>
-      <div id="attachment-actions" class="attachment-actions" aria-label="图片操作" hidden><button data-attachment-action="caption" aria-label="注释" title="注释"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4zM8 9h8"/></svg></button><button data-attachment-action="draw" aria-label="绘画" title="绘画"><svg viewBox="0 0 24 24"><path d="m4 18 3-1 10-10-2-2L5 15zM13 7l2 2"/></svg></button><button data-attachment-action="resize" aria-label="调整大小" title="调整大小"><svg viewBox="0 0 24 24"><path d="M3 10V3h7M21 14v7h-7M3 3l7 7m11 11-7-7"/></svg></button><button data-attachment-action="copy" aria-label="复制" title="复制"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4H4v12h4"/></svg></button><button data-attachment-action="mindmap" aria-label="编辑导图" title="编辑导图" hidden><svg viewBox="0 0 24 24"><path d="M4 12h8m0 0V5h6m-6 7v7h6"/><circle cx="4" cy="12" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="18" cy="19" r="2"/></svg></button><button data-attachment-action="delete" aria-label="删除图片" title="删除图片"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13"/></svg></button></div>
-      <div id="more-menu" class="more-menu" hidden><button id="history-note">历史版本</button><button id="pin-note">置顶</button><button id="archive-note">归档</button><button id="move-note">移动到</button><button id="delete-note">移至回收站</button><button id="restore-note">恢复笔记</button></div>
+      <div id="format-toolbar" class="editor-toolbar format-toolbar" aria-label="文字格式" hidden><button id="edit-undo" title="撤销" aria-label="撤销" disabled data-icon="undo"></button><button id="edit-redo" title="前进" aria-label="前进" disabled data-icon="redo"></button><button data-format="h1" aria-label="一级标题" title="一级标题">H1</button><button data-format="h2" aria-label="二级标题" title="二级标题">H2</button><button data-format="h3" aria-label="三级标题" title="三级标题">H3</button><button data-format="bold" aria-label="粗体" title="粗体"><b>B</b></button><button data-format="italic" aria-label="斜体" title="斜体"><i>I</i></button><button data-format="underline" aria-label="下划线" title="下划线"><u>U</u></button><button data-format="strike" aria-label="删除线" title="删除线"><s>S</s></button><button data-format="unordered" aria-label="无序列表" title="无序列表"><svg viewBox="0 0 24 24"><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/><path d="M9 6h12M9 12h12M9 18h12"/></svg></button><button data-format="ordered" aria-label="序号列表" title="序号列表"><svg viewBox="0 0 24 24"><path d="M3 5h2v5M2 10h4M2 15c0-2 4-2 4 0 0 1-4 2-4 4h4M10 6h11M10 12h11M10 18h11"/></svg></button><button data-format="outdent" data-icon="outdent" aria-label="减少缩进" title="减少缩进"></button><button data-format="indent" data-icon="indent" aria-label="增加缩进" title="增加缩进"></button><button data-format="quote" aria-label="引用" title="引用"><svg viewBox="0 0 24 24"><path d="M4 11c0-3 2-5 5-5v3c-1 0-2 1-2 2h3v7H4zm10 0c0-3 2-5 5-5v3c-1 0-2 1-2 2h3v7h-6z"/></svg></button><button data-format="divider" aria-label="分割线" title="分割线"><svg viewBox="0 0 24 24"><path d="M3 12h18"/></svg></button><button data-format="align-left" aria-label="左对齐" title="左对齐"><svg viewBox="0 0 24 24"><path d="M3 5h18M3 9h12M3 13h18M3 17h12"/></svg></button><button data-format="align-center" aria-label="居中对齐" title="居中对齐"><svg viewBox="0 0 24 24"><path d="M3 5h18M6 9h12M3 13h18M6 17h12"/></svg></button><button data-format="align-right" aria-label="右对齐" title="右对齐"><svg viewBox="0 0 24 24"><path d="M3 5h18M9 9h12M3 13h18M9 17h12"/></svg></button><button data-insert="table" aria-label="表格" title="表格" data-icon="table"></button><button id="hide-format" aria-label="返回插入工具" title="返回插入工具" data-icon="close"></button></div>
+      <div id="background-strip" class="background-strip" role="group" aria-label="选择笔记背景" hidden></div>
+      <div id="attachment-actions" class="attachment-actions" aria-label="图片操作" hidden><button data-attachment-action="caption" data-icon="caption" aria-label="注释" title="注释"></button><button data-attachment-action="draw" aria-label="绘画" title="绘画" data-icon="memo"></button><button data-attachment-action="resize" data-icon="resize" aria-label="调整大小" title="调整大小"></button><button data-attachment-action="copy" data-icon="copy" aria-label="复制" title="复制"></button><button data-attachment-action="mindmap" aria-label="编辑导图" title="编辑导图" hidden data-icon="mindmap"></button><button data-attachment-action="delete" aria-label="删除图片" title="删除图片" data-icon="trash"></button></div>
+      <div id="more-menu" class="more-menu" hidden><button id="history-note" data-icon="history">历史版本</button><button id="pin-note">置顶</button><button id="archive-note">归档</button><button id="move-note" data-icon="folder">移动到</button><button id="delete-note" data-icon="trash">移至回收站</button><button id="restore-note" data-icon="undo">恢复笔记</button></div>
     </section>
-    <section id="history" class="history-panel" hidden><header><button id="history-close" aria-label="返回编辑">←</button><h2>历史版本</h2></header><div id="history-list"></div></section>
-    <section id="settings-panel" class="settings-panel" hidden>
+    <dialog id="history" class="history-panel" aria-label="历史版本"><header><button id="history-close" aria-label="返回编辑" data-icon="back"></button><h2>历史版本</h2></header><p class="error" id="history-error" role="alert"></p><div id="history-list"></div></dialog>
+    <section id="settings-panel" class="settings-panel" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
       <div class="settings-sheet">
-        <header><button id="settings-back" aria-label="关闭设置">×</button><h2>设置</h2></header>
+        <header><button id="settings-back" aria-label="关闭设置" data-icon="close"></button><h2 id="settings-title">设置</h2></header>
         <div class="settings-content">
-        <div class="settings-group appearance-group"><h3>外观</h3><button id="language-select" class="setting-row preference-row" type="button" aria-haspopup="dialog"><span>语言</span><span class="preference-current"><span id="language-value"></span><span class="preference-chevron" aria-hidden="true">›</span></span></button><button id="theme-select" class="setting-row preference-row" type="button" aria-haspopup="dialog"><span>主题</span><span class="preference-current"><span id="theme-value"></span><span class="preference-chevron" aria-hidden="true">›</span></span></button><label class="setting-row appearance-glass"><span>毛玻璃效果</span><input id="glass-toggle" type="checkbox" role="switch"></label></div>
-        <div class="settings-group"><button id="open-archive" class="settings-link"><span>归档</span><span aria-hidden="true">›</span></button><button id="open-trash" class="settings-link"><span>回收站</span><span aria-hidden="true">›</span></button></div>
-        <div class="settings-group"><h3>应用更新</h3><div class="setting-row"><span>当前版本</span><span id="current-version"></span></div><button id="check-update" class="settings-link"><span>检查更新</span><span aria-hidden="true">›</span></button><p id="update-status" class="update-status" role="status"></p><button id="open-update" class="primary" hidden>打开下载页</button></div>
-        <details id="sync-details" class="settings-group"><summary><strong>同步</strong><span id="settings-sync-state">未开启</span></summary><div class="sync-fields">
+        <div class="settings-group appearance-group"><h3>外观</h3><button id="language-select" data-icon="globe" class="setting-row preference-row" type="button" aria-haspopup="dialog"><span>语言</span><span class="preference-current"><span id="language-value"></span><span class="preference-chevron" data-icon="next" aria-hidden="true"></span></span></button><button id="theme-select" data-icon="sun" class="setting-row preference-row" type="button" aria-haspopup="dialog"><span>主题</span><span class="preference-current"><span id="theme-value"></span><span class="preference-chevron" data-icon="next" aria-hidden="true"></span></span></button><label class="setting-row appearance-glass" data-icon="layers"><span>毛玻璃效果</span><input id="glass-toggle" type="checkbox" role="switch"></label></div>
+        <div class="settings-group">
+          <button id="open-archive" data-icon="archive" class="settings-link"><span>归档</span><span data-icon="next" aria-hidden="true"></span></button>
+          <button id="open-trash" data-icon="trash" class="settings-link"><span>回收站</span><span data-icon="next" aria-hidden="true"></span></button>
+          <button id="undo-import" data-icon="undo" class="settings-link" aria-haspopup="dialog" hidden><span>撤销上次导入</span><span data-icon="next" aria-hidden="true"></span></button>
+        </div>
+        <div class="settings-group"><h3>应用更新</h3><div class="setting-row" data-icon="history"><span>当前版本</span><span id="current-version"></span></div><button id="check-update" data-icon="sync" class="settings-link"><span>检查更新</span><span data-icon="next" aria-hidden="true"></span></button><p id="update-status" class="update-status" role="status"></p><button id="open-update" class="primary" hidden>打开下载页</button></div>
+        <details id="sync-details" class="settings-group"><summary data-icon="sync"><strong>同步</strong><span id="settings-sync-state">未开启</span><span class="summary-chevron" data-icon="next" aria-hidden="true"></span></summary><div class="sync-fields">
           <label>服务器地址<input id="server" type="url" placeholder="https://notes.example.com" autocomplete="url"></label>
           <label>访问令牌<input id="token" type="password" autocomplete="off"></label>
           <label>同步口令<input id="sync-passphrase" type="password" autocomplete="new-password"></label>
           <button id="enable-sync" class="primary">连接并同步</button>
           <button id="disable-sync" class="text-button" hidden>关闭同步</button>
           <button id="reset-sync" class="text-button" type="button" hidden>重置同步口令</button>
+          <p id="sync-details-status" role="status"></p>
           <p id="reset-result" role="status"></p>
           <p id="settings-error" class="error"></p>
         </div></details>
         </div>
       </div>
     </section>
+    <dialog id="ai-dialog" class="review-dialog" aria-labelledby="ai-heading">
+      <header><h2 id="ai-heading"></h2><button id="ai-close" class="icon-button" aria-label="关闭" data-icon="close"></button></header>
+      <div id="ai-body" class="review-body"></div>
+      <p id="ai-status" role="status" aria-live="polite"></p>
+      <footer id="ai-actions"></footer>
+    </dialog>
+    <dialog id="share-dialog" class="entry-dialog" aria-labelledby="share-heading">
+      <h2 id="share-heading">快速记录</h2>
+      <textarea id="share-text" aria-label="随笔内容" rows="6" autocomplete="off"></textarea>
+      <p id="share-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button id="share-cancel">取消</button>
+        <button id="share-plan">存下并安排</button>
+        <button id="share-save" class="primary">存为随笔</button>
+      </div>
+    </dialog>
     <dialog id="memo-dialog" class="entry-dialog memo-dialog" aria-labelledby="memo-edit-heading">
       <form id="memo-form">
         <h2 id="memo-edit-heading">编辑随笔</h2>
         <textarea id="memo-edit-text" rows="6" placeholder="记录此刻的想法…" aria-label="随笔内容"></textarea>
-        <div class="dialog-actions"><button type="button" id="memo-edit-cancel">取消</button><button type="submit" class="primary">保存</button></div>
+        <p id="memo-error" class="form-error" role="alert"></p>
+        <div class="dialog-actions"><button type="button" id="memo-restore" hidden>恢复</button><button type="button" id="memo-unarchive" hidden>取消归档</button><button type="button" id="memo-edit-cancel">取消</button><button type="submit" class="primary">保存</button></div>
       </form>
     </dialog>
     <dialog id="reset-dialog" class="entry-dialog" aria-labelledby="reset-heading">
@@ -108,33 +201,112 @@
         <div class="dialog-actions"><button type="button" id="reset-cancel">取消</button><button type="submit">确认重置</button></div>
       </form>
     </dialog>
-    <dialog id="preference-dialog" class="preference-dialog" aria-labelledby="preference-dialog-title"><div class="preference-sheet"><div class="preference-handle" aria-hidden="true"></div><header><h2 id="preference-dialog-title"></h2><button id="preference-close" type="button" aria-label="关闭">×</button></header><div id="preference-options" class="preference-options" role="radiogroup"></div></div></dialog>
-    <dialog id="note-folder-dialog" class="preference-dialog" aria-labelledby="note-folder-dialog-title"><div class="preference-sheet"><div class="preference-handle" aria-hidden="true"></div><header><h2 id="note-folder-dialog-title">分类</h2><button id="note-folder-close" type="button" aria-label="关闭">×</button></header><div id="note-folder-options" class="preference-options folder-options" role="radiogroup" aria-label="分类"></div><button id="note-folder-create" class="preference-option folder-create" type="button">＋ 新建分类</button></div></dialog>
+    <dialog id="preference-dialog" class="preference-dialog" aria-labelledby="preference-dialog-title"><div class="preference-sheet"><div class="preference-handle" aria-hidden="true"></div><header><h2 id="preference-dialog-title"></h2><button id="preference-close" type="button" aria-label="关闭" data-icon="close"></button></header><div id="preference-options" class="preference-options" role="radiogroup"></div></div></dialog>
+    <dialog id="note-folder-dialog" class="preference-dialog" aria-labelledby="note-folder-dialog-title"><div class="preference-sheet"><div class="preference-handle" aria-hidden="true"></div><header><h2 id="note-folder-dialog-title">分类</h2><button id="note-folder-close" type="button" aria-label="关闭" data-icon="close"></button></header><div id="note-folder-options" class="preference-options folder-options" role="radiogroup" aria-label="分类"></div><button id="note-folder-create" class="preference-option folder-create" type="button">＋ 新建分类</button></div></dialog>
     <dialog id="folder-dialog" class="entry-dialog"><form><h2 id="folder-dialog-title">新建分类</h2><input id="folder-name" maxlength="80" placeholder="分类名称" aria-label="分类名称"><p id="folder-error" class="error"></p><div class="dialog-actions"><button id="folder-cancel" type="button">取消</button><button id="folder-save" type="submit">保存</button></div></form></dialog>
-    <dialog id="folder-manage-dialog" class="entry-dialog"><h2 id="folder-manage-title">分类操作</h2><div id="folder-manage-list"></div><div class="dialog-actions"><button id="folder-manage-close">取消</button></div></dialog>
-    <dialog id="move-dialog" class="entry-dialog"><h2>移动到</h2><select id="move-folder" aria-label="目标分类"></select><div class="dialog-actions"><button id="move-cancel">取消</button><button id="move-save">移动</button></div></dialog>
+    <dialog id="folder-manage-dialog" class="entry-dialog"><h2 id="folder-manage-title">分类操作</h2><div id="folder-manage-list"></div><p id="folder-manage-error" role="alert" class="error"></p><div class="dialog-actions"><button id="folder-manage-close">取消</button></div></dialog>
+    <dialog id="move-dialog" class="entry-dialog"><h2>移动到</h2><select id="move-folder" aria-label="目标分类"></select><p class="error" id="move-error" role="alert"></p><div class="dialog-actions"><button id="move-cancel">取消</button><button id="move-save">移动</button></div></dialog>
     <input id="pick-image" type="file" accept="image/*" hidden><input id="pick-camera" type="file" accept="image/*" capture="environment" hidden><input id="pick-file" type="file" hidden><input id="pick-audio" type="file" accept="audio/*" hidden>
-    <dialog id="image-source-dialog" class="entry-dialog image-source-dialog" aria-label="添加图片"><h2>添加图片</h2><div class="image-source-options"><button id="image-from-album" aria-label="从相册选择"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="3.5" width="19" height="17" rx="2.5"/><circle cx="8" cy="9" r="1.5"/><path d="m3 18 6-6 3.5 3.5 3-3L21 18"/></svg><span>相册</span></button><button id="image-from-camera" aria-label="拍照"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4l2-2h6l2 2h4v13H3z"/><circle cx="12" cy="13" r="3.5"/></svg><span>拍照</span></button></div><div class="dialog-actions"><button id="image-source-cancel">取消</button></div></dialog>
-    <dialog id="todo-dialog" class="todo-dialog" aria-label="编辑待办"><div class="todo-sheet"><header class="sr-only"><h2 id="todo-dialog-heading">新建待办</h2><button id="todo-close" aria-label="关闭">×</button></header><input id="todo-title" class="todo-title-input" placeholder="待办清单" aria-label="清单标题" hidden><div id="todo-edit-items" class="todo-edit-items"></div><button id="todo-add-item" class="todo-add-item">＋ 添加一项</button><footer><button id="todo-reminder-button" class="todo-date-label" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span id="todo-date-text">设置提醒</span></button><input id="todo-reminder" type="hidden"><button id="todo-archive" class="text-button" hidden>归档</button><button id="todo-delete" class="text-button" hidden>移至回收站</button><button id="todo-restore" class="text-button" hidden>恢复</button><button id="todo-done" class="primary">完成</button></footer></div></dialog>
-    <dialog id="reminder-dialog" class="reminder-dialog" aria-label="设置提醒时间"><div class="reminder-sheet"><h2>设置提醒时间</h2><div class="reminder-options"><label>提醒时间<input id="reminder-time" type="time" aria-label="提醒时间"></label><label>重复提醒<select id="reminder-repeat" aria-label="重复提醒"><option value="none">不重复</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="yearly">每年</option></select></label><label>农历<input id="reminder-lunar" type="checkbox" role="switch" aria-label="农历"></label></div><div class="reminder-month"><button id="reminder-prev" aria-label="上个月">‹</button><strong id="reminder-month-label"></strong><button id="reminder-next" aria-label="下个月">›</button></div><div class="reminder-weekdays" aria-hidden="true"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div><div id="reminder-days" class="reminder-days" aria-label="选择提醒日期"></div><p id="reminder-error" class="error" role="status"></p><footer><button id="reminder-clear" hidden>移除提醒</button><button id="reminder-cancel">取消</button><button id="reminder-confirm">确定</button></footer></div></dialog>
+    <dialog id="image-source-dialog" class="entry-dialog image-source-dialog" aria-label="添加图片"><h2>添加图片</h2><div class="image-source-options"><button id="image-from-album" aria-label="从相册选择" data-icon="image"><span>相册</span></button><button id="image-from-camera" aria-label="拍照" data-icon="camera"><span>拍照</span></button></div><div class="dialog-actions"><button id="image-source-cancel">取消</button></div></dialog>
+    <dialog id="todo-dialog" class="todo-dialog" aria-labelledby="todo-dialog-heading">
+      <div class="todo-sheet">
+        <header><h2 id="todo-dialog-heading">新建待办</h2><button id="start-focus" hidden data-icon="timer"><span id="focus-label">专注 25 分钟</span></button><button id="todo-close" data-icon="close" aria-label="关闭"></button></header>
+        <div class="todo-scroll">
+          <div id="todo-source" class="source-box" hidden></div>
+          <button id="first-step" type="button" class="quiet-action" hidden></button>
+          <input id="todo-title" class="todo-title-input" placeholder="待办清单" aria-label="清单标题" hidden>
+          <div id="todo-edit-items" class="todo-edit-items"></div>
+          <button id="todo-add-item" class="todo-add-item" data-icon="plus">添加一项</button>
+          <div class="plan-fields">
+            <label for="todo-day" data-icon="calendar">计划日</label>
+            <div class="day-options" id="day-options"></div>
+            <input id="todo-day" type="date" aria-label="计划日" max="9999-12-31">
+            <button id="todo-reminder-button" class="todo-date-label" type="button" data-icon="bell"><span id="todo-date-text">设置提醒</span></button>
+            <input id="todo-reminder" type="hidden">
+            <button id="link-source" class="todo-date-label" type="button" data-icon="link">关联笔记或随笔</button>
+          </div>
+          <p id="todo-error" class="form-error" role="alert"></p>
+        </div>
+        <footer><button id="todo-archive" class="text-button" hidden>归档</button><button id="todo-delete" class="text-button" hidden>移至回收站</button><button id="todo-restore" class="text-button" hidden>恢复</button><button id="todo-done" class="primary">保存</button></footer>
+      </div>
+    </dialog>
+    <dialog id="schedule-dialog" class="entry-dialog" aria-labelledby="schedule-heading">
+      <h2 id="schedule-heading">安排计划日</h2>
+      <p id="schedule-title" data-user-content></p>
+      <div class="day-options" id="schedule-options"></div>
+      <input id="schedule-date" type="date" aria-label="计划日" max="9999-12-31">
+      <p id="schedule-hint"></p>
+      <p id="schedule-error" class="form-error" role="alert"></p>
+      <div class="dialog-actions"><button id="schedule-cancel">取消</button><button id="schedule-save" class="primary">保存</button></div>
+    </dialog>
+    <dialog id="reminder-dialog" class="reminder-dialog" aria-label="设置提醒时间"><div class="reminder-sheet"><h2>设置提醒时间</h2><p id="web-reminder-hint" hidden>网页只保存提醒时间。同步到 Android 并允许通知后，可在手机上收到提醒。</p><div class="reminder-options"><label>提醒时间<input id="reminder-time" type="time" aria-label="提醒时间"></label><label>重复提醒<select id="reminder-repeat" aria-label="重复提醒"><option value="none">不重复</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="yearly">每年</option></select></label><label>农历<input id="reminder-lunar" type="checkbox" role="switch" aria-label="农历"></label></div><div class="reminder-month"><button id="reminder-prev" aria-label="上个月" data-icon="prev"></button><strong id="reminder-month-label"></strong><button id="reminder-next" aria-label="下个月" data-icon="next"></button></div><div class="reminder-weekdays" aria-hidden="true"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div><div id="reminder-days" class="reminder-days" aria-label="选择提醒日期"></div><p id="reminder-error" class="error" role="status"></p><footer><button id="reminder-clear" hidden>移除提醒</button><button id="reminder-cancel">取消</button><button id="reminder-confirm">确定</button></footer></div></dialog>
     <dialog id="record-dialog" class="entry-dialog"><h2>录音</h2><p id="record-status">点击开始录音</p><div class="dialog-actions"><button id="record-cancel">取消</button><button id="record-start">开始</button><button id="record-stop" hidden>结束并保存</button><button id="record-pick">选择音频</button></div></dialog>
     <dialog id="drawing-dialog" class="drawing-dialog" aria-label="绘图编辑器">
-      <header class="drawing-header"><button id="drawing-cancel" class="drawing-icon" aria-label="返回"><svg viewBox="0 0 24 24"><path d="m12 4-8 8 8 8M4 12h17"/></svg></button><div class="drawing-header-actions"><button id="drawing-undo" class="drawing-icon" aria-label="撤销" disabled><svg viewBox="0 0 24 24"><path d="m9 8-5 5 5 5M4 13h10a6 6 0 0 1 6 6"/></svg></button><button id="drawing-redo" class="drawing-icon" aria-label="重做" disabled><svg viewBox="0 0 24 24"><path d="m15 8 5 5-5 5m5-5H10a6 6 0 0 0-6 6"/></svg></button><button id="drawing-save" class="drawing-icon" aria-label="保存绘图"><svg viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg></button></div></header>
+      <header class="drawing-header">
+        <button id="drawing-cancel" class="drawing-icon" data-icon="back" aria-label="返回"></button>
+        <div class="drawing-header-actions">
+          <button id="drawing-undo" class="drawing-icon" data-icon="undo" aria-label="撤销" disabled></button>
+          <button id="drawing-redo" class="drawing-icon" data-icon="redo" aria-label="重做" disabled></button>
+          <button id="drawing-save" class="drawing-icon" data-icon="check" aria-label="保存绘图"></button>
+        </div>
+      </header>
       <div class="drawing-canvas-shell"><canvas id="drawing-canvas" aria-label="自由绘图画布"></canvas></div>
       <div id="drawing-color-popover" class="drawing-popover drawing-palette" hidden><button data-drawing-color="#222222" aria-label="黑色" style="--swatch:#222222"></button><button data-drawing-color="#777777" aria-label="灰色" style="--swatch:#777777"></button><button data-drawing-color="#f05c52" aria-label="红色" style="--swatch:#f05c52"></button><button data-drawing-color="#ff9d36" aria-label="橙色" style="--swatch:#ff9d36"></button><button data-drawing-color="#ffbf18" aria-label="黄色" style="--swatch:#ffbf18"></button><button data-drawing-color="#5daf74" aria-label="绿色" style="--swatch:#5daf74"></button><button data-drawing-color="#4d8fd4" aria-label="蓝色" style="--swatch:#4d8fd4"></button><button data-drawing-color="#9369c9" aria-label="紫色" style="--swatch:#9369c9"></button><input id="drawing-color" type="color" value="#222222" aria-label="更多颜色"></div>
       <div id="drawing-size-popover" class="drawing-popover drawing-size" hidden><span class="drawing-size-preview" aria-hidden="true"></span><input id="drawing-size" type="range" min="1" max="32" value="4" aria-label="画笔粗细"><output id="drawing-size-value">4</output></div>
       <nav class="drawing-tools" aria-label="绘图工具">
         <button id="drawing-color-button" class="drawing-tool-color" aria-label="颜色" aria-expanded="false"><i id="drawing-color-indicator"></i></button>
         <button id="drawing-pencil" class="drawing-brush active" data-drawing-tool="pencil" aria-label="铅笔" aria-pressed="true"><svg viewBox="0 0 64 116" aria-hidden="true"><path d="M29 13 27 102l5 12 5-12-2-89Z" fill="#f4f4f4" stroke="#c9c9c9"/><path d="M29 13c0-4 1-8 3-12 2 4 3 8 3 12Z" fill="#242424"/><path d="M31 14v88" stroke="#d4d4d4" stroke-width="2"/><path d="m27 102 5 12 5-12Z" fill="#c9c9c9"/></svg></button>
-        <button id="drawing-brush" class="drawing-brush" data-drawing-tool="brush" aria-label="毛笔" aria-pressed="false"><svg viewBox="0 0 64 116" aria-hidden="true"><path d="M31 0c-7 16-11 29-8 35 3 6 15 6 18 0 3-6-2-19-10-35Z" fill="#62b6e9"/><path d="M23 35h18l-4 13H27Z" fill="#d5dce2"/><path d="M27 48h10l2 63H25Z" fill="#f7f7f7" stroke="#d7d7d7"/><circle cx="32" cy="76" r="2" fill="#62b6e9"/></svg></button>
+        <button id="drawing-brush" class="drawing-brush" data-drawing-tool="brush" aria-label="毛笔" aria-pressed="false"><svg viewBox="0 0 64 116" aria-hidden="true"><path d="M31 0c-7 16-11 29-8 35 3 6 15 6 18 0 3-6-2-19-10-35Z" fill="#62b6e9"/><path d="M23 35h18l-4 13H27Z" fill="#d5dce2"/><path d="M27 48h10l2 63H25Z" fill="#e6effb" stroke="#d7d7d7"/><circle cx="32" cy="76" r="2" fill="#62b6e9"/></svg></button>
         <button id="drawing-marker" class="drawing-brush" data-drawing-tool="marker" aria-label="荧光笔" aria-pressed="false"><svg viewBox="0 0 64 116" aria-hidden="true"><path d="M21 19 43 12v22l-22 5Z" fill="#ffac46"/><path d="M22 39h20v12H22Z" fill="#e8e8e8"/><path d="M24 51h16l3 60H21Z" fill="#f8f8f8" stroke="#d9d9d9"/><circle cx="32" cy="87" r="2" fill="#ffac46"/></svg></button>
         <button id="drawing-pen" class="drawing-brush" data-drawing-tool="pen" aria-label="钢笔" aria-pressed="false"><svg viewBox="0 0 64 116" aria-hidden="true"><path d="M32 0 23 29l9 20 9-20Z" fill="#d8dde1" stroke="#aeb5b8"/><path d="M32 5v38" stroke="#76b86a" stroke-width="2"/><path d="M25 48h14l2 63H23Z" fill="#fafafa" stroke="#d5d5d5"/><path d="M26 74h12" stroke="#76b86a" stroke-width="3"/></svg></button>
         <button id="drawing-eraser" class="drawing-brush" data-drawing-tool="eraser" aria-label="橡皮" aria-pressed="false"><svg viewBox="0 0 64 116" aria-hidden="true"><rect x="14" y="20" width="36" height="85" rx="12" fill="#f4f4f4" stroke="#dcdcdc"/><path d="M18 42h28" stroke="#e3e3e3" stroke-width="3"/><path d="m25 67 5 5-4 6m13-11-5 5 4 6" fill="none" stroke="#bbb" stroke-width="2"/></svg></button>
         <button id="drawing-size-button" class="drawing-brush drawing-utility" aria-label="粗细" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 19h16" stroke-width="1.4"/><path d="M4 12h16" stroke-width="2.6"/><path d="M4 19h16" stroke-width="4"/></svg></button>
-        <button id="drawing-clear" class="drawing-brush drawing-utility" aria-label="清空画布"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v6m4-6v6"/></svg></button>
+        <button id="drawing-clear" class="drawing-brush drawing-utility" data-icon="trash" aria-label="清空画布"></button>
       </nav>
     </dialog>
-    <dialog id="mindmap-dialog" class="mindmap-dialog" aria-label="思维导图编辑器"><header><button id="mindmap-cancel" aria-label="返回">←</button><h2 id="mindmap-view-title">大纲</h2><div class="mindmap-header-actions"><button id="mindmap-view-toggle" aria-label="切换到思维导图" title="切换到思维导图"><svg viewBox="0 0 24 24"><circle cx="4" cy="12" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M6 12h7V5h4m-4 7v7h4"/></svg></button><button id="mindmap-more" aria-label="更多操作" hidden>⋯</button><button id="mindmap-save" aria-label="完成">✓</button></div></header><div id="mindmap-more-menu" class="mindmap-more-menu" hidden><button id="mindmap-history-note">历史版本</button><button id="mindmap-pin-note">置顶</button><button id="mindmap-archive-note">归档</button><button id="mindmap-move-note">移动到</button><button id="mindmap-delete-note">移至回收站</button><button id="mindmap-restore-note">恢复</button></div><div id="mindmap-outline-view" class="mindmap-content"><div id="mindmap-items" class="mindmap-items"></div><button id="mindmap-add" class="mindmap-add">＋ 添加主题</button></div><div id="mindmap-map-view" class="mindmap-map-view" hidden><div id="mindmap-map-scene" class="mindmap-map-scene"><svg id="mindmap-map-lines" aria-hidden="true"></svg><div id="mindmap-map-nodes"></div></div></div><footer id="mindmap-outline-tools"><button id="mindmap-add-sibling" aria-label="添加同级主题" title="添加同级主题"><svg viewBox="0 0 24 24"><circle cx="7" cy="7" r="2"/><circle cx="7" cy="17" r="2"/><path d="M13 12h8m-4-4v8"/></svg></button><button id="mindmap-add-child" aria-label="添加子主题" title="添加子主题"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><path d="M8 12h6m0 0V6h6m-6 6v6h6m-3-3v6"/></svg></button><button id="mindmap-outdent" aria-label="提升一级" title="提升一级">←</button><button id="mindmap-indent" aria-label="缩进一级" title="缩进一级">→</button></footer><footer id="mindmap-map-tools" hidden><button id="mindmap-edit-node" aria-label="编辑文字" title="编辑文字"><svg viewBox="0 0 24 24"><path d="m4 20 4-1 11-11-3-3L5 16zM14 7l3 3"/></svg></button><button id="mindmap-map-sibling" aria-label="添加同级主题" title="添加同级主题"><svg viewBox="0 0 24 24"><circle cx="7" cy="7" r="2"/><circle cx="7" cy="17" r="2"/><path d="M13 12h8m-4-4v8"/></svg></button><button id="mindmap-map-child" aria-label="添加子主题" title="添加子主题"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><path d="M8 12h6m0 0V6h6m-6 6v6h6m-3-3v6"/></svg></button><button id="mindmap-delete-node" aria-label="删除主题" title="删除主题"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13"/></svg></button></footer></dialog>
+    <dialog id="mindmap-dialog" class="mindmap-dialog" aria-label="思维导图编辑器">
+      <header>
+        <button id="mindmap-cancel" data-icon="back" aria-label="返回"></button>
+        <h2 id="mindmap-view-title">大纲</h2>
+        <div class="mindmap-header-actions">
+          <button id="mindmap-view-toggle" aria-label="切换到思维导图" title="切换到思维导图"></button>
+          <button id="mindmap-more" data-icon="more" aria-label="更多操作" hidden></button>
+          <button id="mindmap-save" data-icon="check" aria-label="完成"></button>
+        </div>
+      </header>
+      <div id="mindmap-more-menu" class="mindmap-more-menu" hidden>
+        <button id="mindmap-history-note" data-icon="history">历史版本</button>
+        <button id="mindmap-pin-note">置顶</button>
+        <button id="mindmap-archive-note">归档</button>
+        <button id="mindmap-move-note" data-icon="folder">移动到</button>
+        <button id="mindmap-delete-note" data-icon="trash">移至回收站</button>
+        <button id="mindmap-restore-note" data-icon="undo">恢复</button>
+      </div>
+      <p id="mindmap-error" role="alert" class="error"></p>
+      <div id="mindmap-outline-view" class="mindmap-content">
+        <div id="mindmap-items" class="mindmap-items"></div>
+        <button id="mindmap-add" class="mindmap-add" data-icon="plus">添加主题</button>
+      </div>
+      <div id="mindmap-map-view" class="mindmap-map-view" hidden>
+        <div id="mindmap-map-scene" class="mindmap-map-scene">
+          <svg id="mindmap-map-lines" aria-hidden="true"></svg>
+          <div id="mindmap-map-nodes"></div>
+        </div>
+      </div>
+      <footer id="mindmap-outline-tools">
+        <button id="mindmap-add-sibling" data-icon="sibling" aria-label="添加同级主题" title="添加同级主题"></button>
+        <button id="mindmap-add-child" data-icon="child" aria-label="添加子主题" title="添加子主题"></button>
+        <button id="mindmap-outdent" data-icon="outdent" aria-label="提升一级" title="提升一级"></button>
+        <button id="mindmap-indent" data-icon="indent" aria-label="缩进一级" title="缩进一级"></button>
+      </footer>
+      <footer id="mindmap-map-tools" hidden>
+        <button id="mindmap-center" data-icon="center" aria-label="回到中心主题" title="回到中心主题">居中</button>
+        <button id="mindmap-edit-node" data-icon="memo" aria-label="编辑文字" title="编辑文字">编辑</button>
+        <button id="mindmap-map-sibling" data-icon="sibling" aria-label="添加同级主题" title="添加同级主题">同级</button>
+        <button id="mindmap-map-child" data-icon="child" aria-label="添加子主题" title="添加子主题">子级</button>
+        <button id="mindmap-delete-node" data-icon="trash" aria-label="删除主题" title="删除主题">删除</button>
+      </footer>
+    </dialog>
     <div id="toast" role="status" hidden></div>
   </div>
   <script type="module" src="/app.mjs"></script>

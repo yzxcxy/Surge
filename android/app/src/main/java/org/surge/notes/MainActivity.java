@@ -1,38 +1,54 @@
 package org.surge.notes;
 
-import android.graphics.Point;
+import android.content.Intent;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.drawable.Icon;
+import java.util.Arrays;
 import android.os.Build;
 import android.os.Bundle;
-import android.view.View;
-import android.view.WindowInsets;
+import androidx.core.splashscreen.SplashScreen;
 
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
-    private int lastVisibleHeight = -1;
-
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        SplashScreen.installSplashScreen(this);
+        registerPlugin(SurgeCapturePlugin.class);
+        registerPlugin(SurgeAppearancePlugin.class);
         super.onCreate(savedInstanceState);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) updateShortcuts();
         if (bridge != null && bridge.getWebView() != null) {
             bridge.getWebView().getSettings().setSupportZoom(false);
             bridge.getWebView().getSettings().setBuiltInZoomControls(false);
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            View decor = getWindow().getDecorView();
-            decor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
-                WindowInsets insets = decor.getRootWindowInsets();
-                if (insets == null || bridge == null || bridge.getWebView() == null) return;
-                Point screen = new Point();
-                getWindowManager().getDefaultDisplay().getRealSize(screen);
-                int visibleHeight = Math.max(0, screen.y - insets.getInsets(WindowInsets.Type.ime()).bottom);
-                if (Math.abs(visibleHeight - lastVisibleHeight) < 2) return;
-                lastVisibleHeight = visibleHeight;
-                float cssHeight = visibleHeight / getResources().getDisplayMetrics().density;
-                bridge.getWebView().evaluateJavascript(
-                    "window.surgeSetVisibleHeight && window.surgeSetVisibleHeight(" + cssHeight + ")", null
-                );
-            });
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.N_MR1)
+    private void updateShortcuts() {
+        // Reuse the running singleTask activity. An open editor keeps its draft.
+        ShortcutManager manager = getSystemService(ShortcutManager.class);
+        if (manager == null) return;
+        try {
+            if (manager.isRateLimitingActive()) return;
+            ShortcutInfo capture = new ShortcutInfo.Builder(this, "capture")
+                .setShortLabel(getString(R.string.shortcut_capture))
+                .setIcon(Icon.createWithResource(this, R.drawable.shortcut_capture))
+                .setIntent(new Intent(this, MainActivity.class).setAction(SurgeCapturePlugin.CAPTURE))
+                .build();
+            ShortcutInfo today = new ShortcutInfo.Builder(this, "today")
+                .setShortLabel(getString(R.string.shortcut_today))
+                .setIcon(Icon.createWithResource(this, R.drawable.shortcut_today))
+                .setIntent(new Intent(this, MainActivity.class).setAction(SurgeCapturePlugin.TODAY))
+                .build();
+            if (manager.getDynamicShortcuts().size() == 2 &&
+                manager.getDynamicShortcuts().stream().allMatch(item ->
+                    ("capture".equals(item.getId()) && capture.getShortLabel().equals(item.getShortLabel())) ||
+                    ("today".equals(item.getId()) && today.getShortLabel().equals(item.getShortLabel())))) return;
+            manager.setDynamicShortcuts(Arrays.asList(capture, today));
+        } catch (IllegalStateException | IllegalArgumentException | SecurityException ignored) {
+            // Launchers may restrict shortcuts, e.g. in a locked work profile.
         }
     }
 

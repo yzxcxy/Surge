@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="icon" type="image/png" href="/icon-192.png">
+  <title>Surge · 本机只读会话</title>
+  <style>
+    :root { font: 16px/1.7 system-ui, sans-serif; color-scheme: light dark; }
+    main { max-width: 32rem; margin: 14vh auto; padding: 1.5rem; }
+    h1 { font-size: 1.4rem; margin: .8rem 0; }
+    strong { color: light-dark(#30527e,#b1cfff); }
+    p { opacity: .78; }
+  </style>
+</head>
+<body>
+  <main>
+    <strong>Surge</strong>
+    <h1 id="status" role="status">正在检查浏览器支持…</h1>
+    <p id="scope">此页只供支持 WebMCP 的浏览器按需查询。查询结果可能进入对话。关闭标签页即可结束本次访问。</p>
+  </main>
+  <script type="module" src="/library-bridge.mjs"></script>
+</body>
+</html>

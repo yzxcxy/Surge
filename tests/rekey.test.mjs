@@ -103,3 +103,24 @@ test('competing uploads invalidate a stage; a lost commit response is reconciled
   assert.equal(result.blobs.length,1);
   assert.equal(result.meta.salt,(await fetchInfo(input.server)).salt);
 });
+
+test('a superseded oversized local revision survives a passphrase change without entering the sync log', async t => {
+  const { input, blob, send, note } = await fixture(t);
+  const { key, server, token, salt } = input;
+  const longText = '长文字'.repeat(18000);
+  const oversized = { ...await makeOp(key, input.ops[0].actor, 3, note, 'body', longText), localPending:true };
+  assert.ok(oversized.ciphertext.length > 200_000);
+  await assert.rejects(resetPassphrase({ ...input, ops:[...input.ops, oversized] }),/过长/);
+  input.ops.push(await makeOp(key,input.ops[0].actor,4,note,'body','短版本'));
+  input.cursor = input.ops.length;
+  await uploadBlob(server, token, blob, salt);
+  await send();
+  const result = await resetPassphrase({ ...input, ops:[...input.ops, oversized] });
+  const retained = result.ops.find(op => op.id === oversized.id);
+  assert.ok(retained.localPending && retained.ciphertext !== oversized.ciphertext);
+  assert.equal(await decryptValue(result.meta.deviceKey, retained.ciphertext), longText);
+  assert.equal((await materialize(result.ops,result.meta.deviceKey)).notes.get(note).body,'短版本');
+  const remote = await exchange(server,token,0,[],result.meta.salt);
+  assert.ok(!remote.ops.some(op => op.id === retained.id));
+  assert.equal(remote.cursor, input.cursor);
+});

@@ -239,6 +239,9 @@ def main():
         renamed = True
         config = old['Config'].copy()
         config['Image'] = IMAGE
+        # The offline image always uses /app, including when the previous
+        # container used a version-specific SSH deployment directory.
+        config['WorkingDir'] = '/app'
         config['Labels'] = dict(config.get('Labels') or {})
         config['Labels']['org.surge.upgrade-attempt'] = marker
         config['HostConfig'] = host

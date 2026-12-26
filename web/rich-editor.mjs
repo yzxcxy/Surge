@@ -103,6 +103,29 @@ function tableCells(line) {
   return source.split(/(?<!\\)\|/).map(cell => cell.trim().replace(/(?:<br>)+$/g, '').replace(/\\\|/g, '|'));
 }
 
+// Only compact recognized Markdown tables in card previews. Leave pipes in
+// ordinary sentences untouched, including escaped pipes within cells.
+export function compactTablePreview(text) {
+  if (!text.includes('|') || !text.includes('---')) return text;
+  const lines = text.split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length;) {
+    if (!lines[i].startsWith('|') || !/^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?$/.test(lines[i + 1] || '')) {
+      out.push(lines[i++]);
+      continue;
+    }
+    const header = tableCells(lines[i]);
+    out.push(header.filter(Boolean).join(' · '));
+    i += 2;
+    while (i < lines.length && lines[i].startsWith('|')) {
+      const row = readTableRow(lines, i, header.length);
+      out.push(row.cells.filter(Boolean).join(' · ').replace(/<br>/gi, ' '));
+      i = row.next;
+    }
+  }
+  return out.join('\n').trim();
+}
+
 function readTableRow(lines, start, columns) {
   let source = lines[start];
   let next = start + 1;
@@ -288,6 +311,8 @@ function inlineMarkdown(node) {
   if (node.dataset?.marker) return node.dataset.marker;
   if (tag === 'input' && node.type === 'checkbox') return '';
   const value = [...node.childNodes].map(inlineMarkdown).join('');
+  // Editing a formatted line can leave an empty wrapper at the caret.
+  if (!value && tag !== 'a') return '';
   if (tag === 'b' || tag === 'strong') return '**' + value + '**';
   if (tag === 'i' || tag === 'em') return '*' + value + '*';
   if (tag === 'u') return '<u>' + value + '</u>';

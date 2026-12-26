@@ -22,10 +22,23 @@ export function lunarDayLabel(date) {
   return '三十';
 }
 
-export function reminderOccurrences(when, rule = 'none', lunar = false, now = Date.now()) {
-  if (!Number.isFinite(when) || when <= 0) return [];
+// Start at the interval containing the requested date. Counting calendar
+// days (instead of elapsed hours) keeps the anchor correct across DST.
+function firstInterval(anchor, target, rule) {
+  const years = target.getFullYear() - anchor.getFullYear();
+  if (rule === 'yearly') return years;
+  if (rule === 'monthly') return years * 12 + target.getMonth() - anchor.getMonth();
+  const midnight = date => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  const days = (midnight(target) - midnight(anchor)) / 86400000;
+  return rule === 'weekly' ? Math.floor(days / 7) : days;
+}
+
+export function reminderOccurrences(when, rule = 'none', lunar = false, now = Date.now(), maximum = Number.MAX_SAFE_INTEGER) {
+  if (!Number.isFinite(when) || when <= 0 || !Number.isSafeInteger(maximum) || maximum < 1) return [];
   const anchor = new Date(when);
-  const limit = { none: 1, daily: 90, weekly: 52, monthly: 24, yearly: 8 }[rule] || 1;
+  // A preview needs only the next occurrence. Never expand the usual alarm
+  // scheduling horizon even if the requested maximum is larger.
+  const limit = Math.min(maximum, { none: 1, daily: 90, weekly: 52, monthly: 24, yearly: 8 }[rule] || 1);
   const earliest = Math.max(now + 1000, when);
   const result = [];
   if (rule === 'none') return when >= earliest ? [when] : [];
@@ -42,7 +55,8 @@ export function reminderOccurrences(when, rule = 'none', lunar = false, now = Da
     return result;
   }
 
-  for (let index = 0; index < 4000 && result.length < limit; index++) {
+  const first = firstInterval(anchor, new Date(earliest), rule);
+  for (let index = first; index < first + 4000 && result.length < limit; index++) {
     let date;
     if (rule === 'daily') date = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + index, anchor.getHours(), anchor.getMinutes());
     else if (rule === 'weekly') date = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + index * 7, anchor.getHours(), anchor.getMinutes());

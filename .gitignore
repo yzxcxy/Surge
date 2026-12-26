@@ -9,6 +9,7 @@ android/app/src/main/assets/public/
 dist/
 data/
 .env
+.surge-nas.json
 .DS_Store
 base.apk
 docs/xiaomi-*-reference.png

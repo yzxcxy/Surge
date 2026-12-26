@@ -40,3 +40,19 @@ test('current state matches sequential replay with unordered edits and ties', as
   const wrongKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
   await assert.rejects(() => materialize(ops, wrongKey), { name: 'OperationError' });
 });
+
+test('versions show whole saves and keep legacy edits without updating the last revision on a pin', async () => {
+  const key = await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+  const changes = [
+    ['title','活动导图'], ['body','- 讨论'], ['updatedAt',1000],
+    ['title','活动复盘'], ['body','- 路线'], ['updatedAt',2000],
+    ['pinned',true], ['updatedAt',3000],
+    ['body','第一条旧记录'], ['body','第二条旧记录']
+  ];
+  const ops = await Promise.all(changes.map(([field,value], index) => makeOp(key,'desktop',index+1,'n',field,value)));
+  const versions = await historyForNote(ops.reverse(), key, 'n');
+  assert.deepEqual(versions.map(v => [v.title, v.body, v.timestamp]), [
+    ['活动复盘','第二条旧记录',0], ['活动复盘','第一条旧记录',0],
+    ['活动复盘','- 路线',2000], ['活动导图','- 讨论',1000]
+  ]);
+});

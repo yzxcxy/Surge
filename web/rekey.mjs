@@ -1,4 +1,4 @@
-import { decryptValue, deriveKey, downloadBlob, encryptValue, exchange, fetchInfo, vaultUrl } from './core.mjs';
+import { decryptValue, deriveKey, downloadBlob, encryptValue, exchange, fetchInfo, planUploads, vaultUrl } from './core.mjs';
 
 function requireSame(left,right) {
   if(JSON.stringify(left)!==JSON.stringify(right)) throw new Error('数据校验失败，请检查本机与服务器的数据');
@@ -16,7 +16,9 @@ async function reencrypt(oldKey,newKey,ciphertext,cached) {
 // No local database writes until the server has published the complete snapshot.
 export async function resetPassphrase({server,token,key,salt,cursor,ops,blobs,folders,passphrase,progress=()=>{}}) {
   if(!passphrase || passphrase.length<8) throw new Error('新口令至少需要 8 个字符');
-  if(!key || !server || !token || !salt || !cursor || ops.some(o=>o.localPending) || blobs.some(b=>b.localPending))
+  const { pending, blocked, retained } = planUploads(ops);
+  if(blocked.size) throw new Error('有记录过长，请拆分后重新同步');
+  if(!key || !server || !token || !salt || !cursor || pending.length || blobs.some(b=>b.localPending))
     throw new Error('请先完成同步，确认本机没有待上传的内容');
   const info=await fetchInfo(server);
   if(info.rekey!==1) throw new Error('请先升级 Surge Docker 服务端');
@@ -37,6 +39,13 @@ export async function resetPassphrase({server,token,key,salt,cursor,ops,blobs,fo
   const cached=new Map(blobs.map(blob=>[blob.id,blob]));
   const available=new Set(snapshot.blobs);
   const newOps=[],newBlobs=[];
+  // Only superseded revisions too large for v1 are local-only. Rotate them
+  // before the server switch, preserving their IDs and local history.
+  for(const op of retained) {
+    const {fresh}=await reencrypt(key,nextKey,op.ciphertext);
+    newOps.push({...op,ciphertext:fresh});
+    local.delete(op.id);
+  }
   let batch=[],size=0,offset=0;
   const flush=async()=>{
     if(!batch.length) return;

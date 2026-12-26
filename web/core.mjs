@@ -1,5 +1,6 @@
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+export const recordIdPattern = /^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$/;
 export const fields = ['title', 'body', 'folder', 'pinned', 'archived', 'deleted', 'purged', 'kind', 'reminderAt', 'reminderRule', 'reminderLunar', 'background', 'updatedAt'];
 export const bytesToUrl = bytes => {
   let binary = '';
@@ -38,24 +39,43 @@ export async function reencryptOps(ops, oldKey, newKey) {
 }
 export async function historyForNote(ops, key, noteId) {
   const ordered = ops.filter(op => op.noteId === noteId).sort((a, b) => a.clock - b.clock || a.actor.localeCompare(b.actor) || a.id.localeCompare(b.id));
-  let title = '', body = '', timestamp = 0;
+  let title = '', body = '', last;
   const versions = [];
+  const pending = [];
+  // One save can contain both a title and a body, followed by updatedAt.
+  // Keep unmatched legacy edits separate. Never infer a batch across a
+  // clock gap, repeated field, or another device's change.
+  const flush = () => {
+    versions.push(...pending);
+    pending.length = 0;
+  };
   for (const op of ordered) {
+    if (last && (last.actor !== op.actor || op.clock !== last.clock + 1)) flush();
+    last = op;
     if (op.field === 'updatedAt') {
-      timestamp = await decryptValue(key, op.ciphertext);
-      if (versions.length) versions[versions.length - 1].timestamp = timestamp;
+      if (pending.length) {
+        const timestamp = await decryptValue(key, op.ciphertext);
+        const latest = pending[pending.length - 1];
+        versions.push({ ...latest, timestamp });
+        pending.length = 0;
+      }
       continue;
     }
     if (op.field !== 'title' && op.field !== 'body') continue;
     const value = await decryptValue(key, op.ciphertext);
     if (op.field === 'title' ? value === title : value === body) continue;
+    if (pending.some(version => version.field === op.field)) flush();
     if (op.field === 'title') title = value; else body = value;
-    versions.push({ title, body, timestamp, opId: op.id });
+    pending.push({ title, body, timestamp: 0, opId: op.id, field: op.field });
   }
-  return versions.reverse();
+  flush();
+  return versions.reverse().map(({ title, body, timestamp, opId }) => ({ title, body, timestamp, opId }));
 }
 export function wins(next, prior) {
   return !prior || next.clock > prior.clock || (next.clock === prior.clock && next.actor > prior.actor);
+}
+export function emptyNote(id) {
+  return { id, title: '', body: '', folder: '', pinned: false, archived: false, deleted: false, purged: false, kind: 'note', reminderAt: 0, reminderRule: 'none', reminderLunar: false, background: 'paper', updatedAt: 0, stamps: {} };
 }
 export async function materialize(ops, key) {
   const notes = new Map();
@@ -67,7 +87,7 @@ export async function materialize(ops, key) {
     maxClock = Math.max(maxClock, op.clock);
     let note = notes.get(op.noteId);
     if (!note) {
-      note = { id: op.noteId, title: '', body: '', folder: '', pinned: false, archived: false, deleted: false, purged: false, kind: 'note', reminderAt: 0, reminderRule: 'none', reminderLunar: false, background: 'paper', updatedAt: 0, stamps: {} };
+      note = emptyNote(op.noteId);
       notes.set(op.noteId, note);
       winners.set(op.noteId, new Map());
     }
@@ -100,11 +120,38 @@ export function vaultUrl(url,salt) {
 function checkGeneration(response) {
   if(response.status===409) throw Object.assign(new Error('同步口令已变更，请使用新口令重新连接'),{code:'VAULT_CHANGED'});
 }
+// Protocol v1 caps each encrypted field at 200,000 ASCII characters.
+// A single oversized note must not block unrelated records or upload only
+// its title. Once shortened, keep the older full revision in local history.
+export function planUploads(ops) {
+  const pending = ops.filter(op => op.localPending);
+  const retained = pending.filter(op => op.ciphertext.length > 200_000);
+  const blocked = new Set();
+  if (!retained.length) return { pending, blocked, retained };
+  const latest = new Map(retained.map(op => [op.noteId + '/' + op.field, null]));
+  for (const op of ops) {
+    const field = op.noteId + '/' + op.field;
+    if (latest.has(field) && wins(op, latest.get(field))) latest.set(field, op);
+  }
+  for (const op of latest.values()) if (op.ciphertext.length > 200_000) blocked.add(op.noteId);
+  return { pending:pending.filter(op => op.ciphertext.length <= 200_000 && !blocked.has(op.noteId)), blocked, retained };
+}
+
 export async function exchange(server, token, cursor, pending, salt) {
   const base = server.replace(/\/$/, '');
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
-  for (let i = 0; i < pending.length; i += 100) {
-    const response = await fetch(vaultUrl(base + '/api/ops',salt), { method: 'POST', headers, body: JSON.stringify({ ops: pending.slice(i, i + 100) }) });
+  // The v1 service limits both operation count and request bytes. Ciphertext,
+  // UUIDs and field names are ASCII. Leave room for the JSON envelope.
+  for (let i = 0; i < pending.length;) {
+    const ops = [];
+    let size = 0;
+    while (i < pending.length && ops.length < 100) {
+      const bytes = JSON.stringify(pending[i]).length + 1;
+      if (ops.length && size + bytes > 1_000_000) break;
+      size += bytes;
+      ops.push(pending[i++]);
+    }
+    const response = await fetch(vaultUrl(base + '/api/ops',salt), { method: 'POST', headers, body: JSON.stringify({ ops }) });
     checkGeneration(response);
     if (!response.ok) throw new Error('Upload failed: ' + response.status);
   }

@@ -4,4 +4,6 @@
     <string name="title_activity_main">Surge</string>
     <string name="package_name">org.surge.notes</string>
     <string name="custom_url_scheme">org.surge.notes</string>
+    <string name="shortcut_capture">快速记录</string>
+    <string name="shortcut_today">今天的待办</string>
 </resources>

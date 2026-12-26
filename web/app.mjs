@@ -1,19 +1,40 @@
 import { resetPassphrase } from './rekey.mjs';
 import { initializePreferences, locale, setLanguage, setTheme, t } from './preferences.mjs';
-import { bytesToUrl, decryptValue, deriveKey, downloadBlob, encryptValue, exchange, fetchInfo, historyForNote, makeOp, materialize, reencryptOps, uploadBlob, urlToBytes } from './core.mjs';
-import { allBlobs, allOps, getBlob, getMeta, openDb, pruneNote, putBlobs, putMeta, putOps, replaceVault } from './db.mjs';
-import { attachmentNode, tableNode, renderInlineMarkdown, renderMarkdown, serializeMarkdown } from './rich-editor.mjs';
+import { bytesToUrl, decryptValue, deriveKey, downloadBlob, encryptValue, exchange, fetchInfo, historyForNote, emptyNote, materialize, planUploads, reencryptOps, uploadBlob, urlToBytes } from './core.mjs';
+import { allBlobs, allOps, getBlob, getMeta, openDb, putBlobs, readVault, commitOps, replaceVault } from './db.mjs';
+import { attachmentNode, tableNode, renderInlineMarkdown, renderMarkdown, serializeMarkdown, compactTablePreview } from './rich-editor.mjs';
 import { APP_VERSION, DEFAULT_REPOSITORY, compareVersions, latestRelease } from './updates.mjs';
 import { lunarDayLabel, reminderOccurrences, reminderNotificationId } from './todo-reminders.mjs';
 
+import { noteKind, taskLines, suggestTask, withoutAttachments as editableBody, todoItems, todoIsChecklist, todoDone, planOf, planValue, plannedDay, dayKey, shiftDay, validDay, backgroundColor, memoFiled, memoFileValue } from './planner.mjs';
+import { prepareChanges, taskFields, indexLinks, reencryptLocalState } from './changes.mjs';
+
+import { chooseUnscheduled, chooseSource } from './chooser.mjs';
+import { initEntries } from './entrypoints.mjs';
+import { mindmapLayout } from './mindmap-layout.mjs';
+import { createFocusTimer } from './focus.mjs';
+import { initImportReview } from './ai-review.mjs';
+import { initIcons, icon, el, button, userText, createPager, initPreviewStatus } from './ui.mjs';
+import { renderLinks, renderMemos, renderPlans, renderEmpty, noMatches, sourceLabel, inInbox } from './workspace.mjs';
+
+initIcons();
 const $ = id => document.getElementById(id);
 if (window.Capacitor?.isNativePlatform?.()) document.documentElement.classList.add('native-app');
 
-let resetting=false, sessionSalt;
+let resetting=false, sessionSalt, generation, revision;
+let editorBaseline, editorConflict = false;
+const vaultGuard = () => ({ salt: sessionSalt, generation });
+const sameVault = snapshot => snapshot.salt === sessionSalt && snapshot.generation === generation;
+const staleWrite = () => Object.assign(new Error('内容已变化，请刷新后重试'), { code: 'STALE' });
 let db, key, server = null, token = null, actor, clock = 0, cursor = 0;
 let notes = new Map(), current = null, draftId = null, view = 'all', tab = 'notes', query = '';
-let syncing = false, syncQueued = false, syncTimer, writeQueue = Promise.resolve(), draftCommit = Promise.resolve();
-let folderCatalog = [], folderDialogMode = 'create', renameFrom = '', folderAssignId = null;
+let syncing = false, syncQueued = false, connecting = false, syncTimer, writeQueue = Promise.resolve();
+let memoDraft, draftConflict = false, postingMemo = false;
+let memoFilter = 'all', planFilter = 'all', weekDay = dayKey(), links = new Map();
+let todoSource = null, todoSourceId = '', todoOriginal = null, memoOriginal = null;
+let aiUndo, undoCipher;
+let lastDay = dayKey(), lastMinute = Math.floor(Date.now() / 60000);
+let folderDialogMode = 'create', renameFrom = '', folderAssignId = null;
 let categorySelectMode = false, selectedCategories = new Set();
 let attachmentUrls = [];
 let bodyRange = null;
@@ -21,7 +42,7 @@ let editorHistory = [], editorHistoryIndex = -1, historyRestoring = false, histo
 let attachmentWriteQueue = Promise.resolve();
 let attachmentTarget = null, attachmentPayload = null;
 let selectMode = false, selectedNotes = new Set(), moveTargets = [];
-let editingTodoId = null, todoExpanded = new Set(), completedTodosOpen = true;
+let editingTodoId = null, todoExpanded = new Set(), completedTodosOpen = false;
 let editingMemoId = null;
 let draftUntouched = false;
 let todoReminderRule = 'none', todoReminderLunar = false, reminderSelectedDate = null, reminderMonth = null;
@@ -29,17 +50,21 @@ let notificationSyncTimer = null, notificationSync = Promise.resolve();
 let exactAlarmSettingRequested = false;
 let nativeVisibleHeight = Infinity;
 let editorClosing = false;
+const retryEdits = new Map();
+const attachmentSaves = new Set();
+const localIssues = new Set();
 let editorTransition = [];
 let layout = localStorage.getItem('surge-layout') === 'grid' ? 'grid' : 'list';
+const pageCards = createPager();
+const focusTimer = createFocusTimer({ getTask: id => notes.get(id), openTask: openTodoEditor });
 const vaultMarker = 'surge-vault-v1';
 const folderRecordBody = 'surge-internal-category-record-v1';
-const isFolderRecord = note => note.body === folderRecordBody;
+const isFolderRecord = note => note.kind === 'note' && note.body === folderRecordBody;
 const syncConfigured = () => {
   const choice = localStorage.getItem('surge-sync-enabled');
   return choice === '1' || (choice === null && Boolean(localStorage.getItem('surge-server') && localStorage.getItem('surge-token')));
 };
 const cleanOp = op => ({ id: op.id, noteId: op.noteId, field: op.field, clock: op.clock, actor: op.actor, ciphertext: op.ciphertext });
-const editableBody = value => value.replace(/\n?!?\[[^\]]*\]\(surge-blob:[a-f0-9-]{36}\)/g, '');
 const previewBody = value => editableBody(value)
   .replace(/<br\s*\/?>/gi, ' ')
   .replace(/^#{1,6}\s+/gm, '')
@@ -49,9 +74,6 @@ const previewBody = value => editableBody(value)
   .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1')
   .trim();
 const mindmapPreview = value => value.split('\n').filter(line => /^\s*-\s/.test(line)).slice(0, 3).map(line => line.replace(/^\s*-\s*/, '')).join(' · ');
-const gridIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>';
-const listIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h16M4 19h16"/></svg>';
-const chevronIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 const backgrounds = [
   ['paper', '白纸'], ['warm', '米色'], ['rose', '浅粉'], ['sage', '浅绿'], ['sky', '浅蓝'], ['lavender', '浅紫']
 ];
@@ -59,6 +81,20 @@ const backgrounds = [
 function status(message, kind = '') {
   $('sync-label').textContent = message;
   $('sync-dot').className = kind;
+  $('sync-details-status').textContent = message;
+}
+function syncWarning(blocked = new Set()) {
+  const alert = $('sync-warning');
+  alert.replaceChildren();
+  alert.hidden = !server || !blocked.size;
+  if (alert.hidden) return;
+  alert.append(el('span', '', locale() === 'en' ?
+    blocked.size + ' too long to sync. Split the content into shorter records. Other records can still sync.' :
+    blocked.size + ' 条内容过长，最新版本仅在本机。请拆分后同步，其他记录可正常同步。'));
+  const id = blocked.values().next().value;
+  alert.append(button(t('查看'), () => {
+    if (notes.has(id) && !notes.get(id).purged) openEditor(id);
+  }, 'quiet-action'));
 }
 function setGlass(enabled) {
   document.body.classList.toggle('glass', enabled);
@@ -69,8 +105,23 @@ function showLegacy(error = '') {
   $('app').hidden = true;
   $('setup').hidden = false;
   $('editor').hidden = true;
-  $('history').hidden = true;
+  $('history').close();
   $('setup-error').textContent = error;
+}
+let previousSettingsFocus;
+function setSettingsVisible(open) {
+  const panel = $('settings-panel');
+  if (open === !panel.hidden) return;
+  if (open) previousSettingsFocus = document.activeElement;
+  panel.hidden = !open;
+  // Native WebView accessibility should not traverse the underlying cards.
+  for (const region of document.querySelectorAll('#app > .sidebar, #app > main')) region.inert = open;
+  if (open) {
+    panel.querySelector('.settings-content').scrollTop = 0;
+    $('settings-back').focus({ preventScroll:true });
+  } else if (previousSettingsFocus?.isConnected) {
+    previousSettingsFocus.focus({ preventScroll:true });
+  }
 }
 function showSettings() {
   if (!$('settings-panel').hidden) return;
@@ -85,25 +136,35 @@ function showSettings() {
   $('reset-sync').hidden = !server;
   $('sync-details').open = false;
   $('current-version').textContent = APP_VERSION;
-  $('settings-panel').hidden = false;
+  importReview.updateUndo();
+  setSettingsVisible(true);
   history.pushState({ surgeSettings: true }, '', location.href);
 }
 function closeSettings() {
   if ($('settings-panel').hidden) return;
-  $('settings-panel').hidden = true;
+  setSettingsVisible(false);
   if (history.state?.surgeSettings) history.back();
 }
+const dateFormats = new Map();
+function dateFormat(options) {
+  const id = locale() + JSON.stringify(options);
+  if (!dateFormats.has(id)) dateFormats.set(id, new Intl.DateTimeFormat(locale(), options));
+  return dateFormats.get(id);
+}
 function niceDate(ms) {
-  return ms ? new Intl.DateTimeFormat(locale(), { month: 'long', day: 'numeric' }).format(ms) : '刚刚';
+  return ms ? dateFormat({ month: 'long', day: 'numeric' }).format(ms) : t('刚刚');
 }
 function editDate(ms, length) {
-  return `${ms ? new Intl.DateTimeFormat(locale(), { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(ms) : '刚刚'}　|　${length} 字`;
+  return (ms ? dateFormat({ month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(ms) : t('刚刚')) + '　|　' + length + ' 字';
 }
 function memoDate(ms) {
-  return ms ? new Intl.DateTimeFormat(locale(), { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(ms) : '刚刚';
+  return ms ? dateFormat({ year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(ms) : t('刚刚');
 }
 function viewName() {
   return view === 'all' ? '笔记' : view === 'pinned' ? '置顶' : view === 'trash' ? '回收站' : view === 'archived' ? '归档' : view === '__uncategorized__' ? '未分类' : view;
+}
+function matchesQuery(note) {
+  return !query || (note.title + '\n' + note.body).toLowerCase().includes(query);
 }
 function activeNotes() {
   return [...notes.values()]
@@ -116,41 +177,38 @@ function activeNotes() {
       return view === 'all' || (view === 'pinned' ? n.pinned : view === '__uncategorized__' ? !n.folder : n.folder === view);
     })
     .filter(n => {
-      if (view === 'trash') return true;
+      if (view === 'trash' || view === 'archived') return true;
       if (tab === 'todos') return noteKind(n) === 'todo';
       if (tab === 'memos') return noteKind(n) === 'memo';
       return noteKind(n) !== 'todo' && noteKind(n) !== 'memo';
     })
-    .filter(n => (n.title + '\n' + n.body).toLowerCase().includes(query))
+    .filter(matchesQuery)
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
 }
-const legacyTodo = note => !note.stamps?.kind && /^- \[[ xX]\] [^\n]+$/.test(note.body) && note.title === note.body.slice(6);
-const noteKind = note => ['todo', 'mindmap', 'memo'].includes(note.kind) ? note.kind : (legacyTodo(note) ? 'todo' : 'note');
-function todoItems(note) {
-  return (note.body || '').split('\n').map(line => /^- \[([ xX])\] (.*)$/.exec(line)).filter(Boolean).map(match => ({ done: match[1].toLowerCase() === 'x', text: match[2] }));
-}
-const todoBody = items => items.filter(item => item.text.trim()).map(item => `- [${item.done ? 'x' : ' '}] ${item.text.trim()}`).join('\n');
-const todoIsChecklist = (note, items = todoItems(note)) => items.length > 1 || (items.length === 1 && !!note.title && note.title.trim() !== items[0].text.trim());
 const reminderRuleLabels = { none: '', daily: '每天', weekly: '每周', monthly: '每月', yearly: '每年' };
-function todoReminderText(when, rule = 'none', lunar = false, completed = false) {
+function todoReminderText(when, rule = 'none', lunar = false, completed = false, occurrence = 0) {
   if (!when) return '';
-  const next = !completed && rule !== 'none' ? reminderOccurrences(when, rule, lunar)[0] : 0;
+  const next = occurrence || (!completed && rule !== 'none' ? reminderOccurrences(when, rule, lunar, Date.now(), 1)[0] : 0);
   const date = new Date(next || when);
   const today = new Date();
   const sameDay = date.toDateString() === today.toDateString();
-  const day = sameDay ? '今天' : new Intl.DateTimeFormat(locale(), { month: 'numeric', day: 'numeric' }).format(date);
-  const time = new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit', hour12: false }).format(date);
-  const repeat = reminderRuleLabels[rule] ? ` · ${reminderRuleLabels[rule]}` : '';
-  return `${day} ${time}${date.getTime() < Date.now() && !next ? ' 已过期' : ''}${repeat}${lunar ? ' · 农历' : ''} ◉`;
+  const day = sameDay ? t('今天') : niceDate(date.getTime());
+  const time = new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date);
+  const repeat = reminderRuleLabels[rule] ? ' · ' + t(reminderRuleLabels[rule]) : '';
+  return day + ' ' + time + (date.getTime() < Date.now() && !next && !completed ? ' ' + t('已过期') : '') + repeat + (lunar ? ' · ' + t('农历') : '');
 }
 const categoryRecords = name => [...notes.values()].filter(note => isFolderRecord(note) && !note.deleted && !note.purged && note.title === name);
 const categoryPinned = name => categoryRecords(name).some(note => note.pinned);
 function allFolders() {
-  return [...new Set([
-    ...folderCatalog,
-    ...[...notes.values()].filter(note => !note.deleted && !note.purged && !note.archived && isFolderRecord(note) && note.title).map(note => note.title),
-    ...[...notes.values()].filter(note => !note.deleted && !note.purged && !note.archived && !isFolderRecord(note) && noteKind(note) !== 'memo' && note.folder).map(note => note.folder)
-  ])].sort((a, b) => Number(categoryPinned(b)) - Number(categoryPinned(a)) || a.localeCompare(b, 'zh-CN'));
+  const names = new Set(), pinned = new Set();
+  for (const note of notes.values()) {
+    if (note.deleted || note.purged || note.archived) continue;
+    if (isFolderRecord(note)) {
+      if (note.title) names.add(note.title);
+      if (note.pinned) pinned.add(note.title);
+    } else if (note.folder && noteKind(note) !== 'memo') names.add(note.folder);
+  }
+  return [...names].sort((a, b) => Number(pinned.has(b)) - Number(pinned.has(a)) || a.localeCompare(b, 'zh-CN'));
 }
 function updateFolderSelect() {
   const value = current ? notes.get(current)?.folder || '' : '';
@@ -162,7 +220,7 @@ function openNoteFolderDialog() {
   const selected = notes.get(id)?.folder || '';
   const dialog = $('note-folder-dialog');
   $('note-folder-dialog-title').textContent = t('分类');
-  $('note-folder-create').textContent = '＋ ' + t('新建分类');
+  $('note-folder-create').replaceChildren(icon('plus'), t('新建分类'));
   $('note-folder-options').replaceChildren(...['', ...allFolders()].map(folder => {
     const button = document.createElement('button');
     button.type = 'button';
@@ -174,22 +232,27 @@ function openNoteFolderDialog() {
     const check = document.createElement('span');
     check.className = 'preference-check';
     check.setAttribute('aria-hidden', 'true');
-    check.textContent = folder === selected ? '✓' : '';
-    button.append(label, check);
+    if (folder === selected) check.append(icon('check'));
+    button.append(icon('folder'), label, check);
     button.onclick = () => {
       dialog.close();
-      if (current === id && folder !== selected) changeNote(id, 'folder', folder);
+      if (current === id && folder !== selected) changeNote(id, 'folder', folder).catch(() => {
+        if (current === id) updateFolderSelect();
+      });
     };
     return button;
   }));
   dialog.showModal();
 }
 function renderCategoryPanel(folders) {
-  const active = [...notes.values()].filter(note => note.id !== draftId && !note.deleted && !note.purged && !note.archived && !isFolderRecord(note) && noteKind(note) !== 'memo');
+  if ($('category-panel').hidden) return;
+  const active = [...notes.values()].filter(note => note.id !== draftId && !note.deleted && !note.purged && !note.archived && !isFolderRecord(note) && ['note', 'mindmap'].includes(noteKind(note)));
+  const counts = new Map();
+  for (const note of active) counts.set(note.folder, (counts.get(note.folder) || 0) + 1);
   const entries = [
     { value: 'all', label: '全部', count: active.length },
-    ...folders.map(folder => ({ value: folder, label: folder, count: active.filter(note => note.folder === folder).length })),
-    { value: '__uncategorized__', label: '未分类', count: active.filter(note => !note.folder).length }
+    ...folders.map(folder => ({ value: folder, label: folder, count: counts.get(folder) || 0 })),
+    { value: '__uncategorized__', label: '未分类', count: counts.get('') || 0 }
   ];
   $('category-list').replaceChildren(...entries.map(entry => {
     const button = document.createElement('button');
@@ -218,11 +281,11 @@ function renderCategoryPanel(folders) {
     return button;
   }));
   $('category-title').textContent = categorySelectMode ? `已选择${selectedCategories.size}项` : '分类';
-  $('category-back').textContent = categorySelectMode ? '×' : '←';
+  $('category-back').replaceChildren(icon(categorySelectMode ? 'close' : 'back'));
   $('category-back').setAttribute('aria-label', categorySelectMode ? '取消选择' : '返回笔记');
   $('category-select-toggle').disabled = !folders.length;
   $('category-select-toggle').setAttribute('aria-label', categorySelectMode ? (selectedCategories.size === folders.length ? '取消全选' : '全选') : '选择分类');
-  $('category-select-toggle').innerHTML = categorySelectMode ? listIcon : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13"/></svg>';
+  $('category-select-toggle').replaceChildren(icon(categorySelectMode ? 'list' : 'checklist'));
   $('category-create').hidden = categorySelectMode;
   $('category-batch-bar').hidden = !categorySelectMode;
   $('category-pin').disabled = !selectedCategories.size;
@@ -230,38 +293,106 @@ function renderCategoryPanel(folders) {
   $('category-edit').disabled = selectedCategories.size !== 1;
   $('category-pin-label').textContent = selectedCategories.size && [...selectedCategories].every(categoryPinned) ? '取消置顶' : '置顶';
 }
-function renderMemoCard(note) {
-  const card = document.createElement('article');
-  card.className = 'memo-card' + (note.pinned ? ' pinned' : '');
-  card.dataset.noteId = note.id;
-  const body = document.createElement('div');
-  body.className = 'memo-card-body';
-  body.textContent = note.body || '';
-  const footer = document.createElement('footer');
-  const time = document.createElement('time');
-  time.dateTime = new Date(note.updatedAt || Date.now()).toISOString();
-  time.textContent = memoDate(note.updatedAt);
-  const actions = document.createElement('div');
-  actions.className = 'memo-actions';
-  const pin = document.createElement('button');
-  pin.type = 'button';
-  pin.textContent = t(note.pinned ? '取消置顶' : '置顶');
-  pin.onclick = () => changeNote(note.id, 'pinned', !note.pinned);
-  const edit = document.createElement('button');
-  edit.type = 'button';
-  edit.textContent = t('编辑');
-  edit.onclick = () => openMemoEditor(note.id);
-  const remove = document.createElement('button');
-  remove.type = 'button';
-  remove.className = 'memo-delete';
-  remove.textContent = t('删除');
-  remove.onclick = () => { if (confirm(t('删除这条随笔？'))) changeNote(note.id, 'deleted', true); };
-  actions.append(pin, edit, remove);
-  footer.append(time, actions);
-  card.append(body, footer);
-  return card;
+function availableSource(id) {
+  const source = notes.get(id);
+  if (!source || source.deleted || source.purged || isFolderRecord(source) || id === draftId || !['note', 'memo'].includes(noteKind(source))) return null;
+  return source;
+}
+function openSource(source) {
+  if (!source) return;
+  if (noteKind(source) === 'memo') openMemoEditor(source.id);
+  else openEditor(source.id);
+}
+function setPlanFilter(filter) {
+  planFilter = filter;
+  render();
+}
+function clearSearch() {
+  query = $('search').value = '';
+  render();
+}
+function updateNavigation() {
+  const active = [...notes.values()].filter(note => note.id !== draftId && !note.deleted && !note.purged && !note.archived && !isFolderRecord(note));
+  $('notes-total').textContent = active.filter(note => ['note', 'mindmap'].includes(noteKind(note))).length || '';
+  const inboxCount = active.filter(note => noteKind(note) === 'memo' && inInbox(note, links)).length;
+  const tasks = active.filter(note => noteKind(note) === 'todo' && !todoDone(note));
+  $('inbox-total').textContent = inboxCount || '';
+  $('tasks-total').textContent = tasks.length || '';
+  const brief = $('brief');
+  brief.hidden = true;
+  if (tab === 'notes' && view === 'all' && !selectMode && !query) {
+    const today = dayKey();
+    const days = tasks.map(note => plannedDay(note)).filter(Boolean);
+    const due = days.filter(day => day === today).length;
+    const overdue = days.filter(day => day < today).length;
+    const english = locale() === 'en';
+    brief.replaceChildren();
+    if (due || overdue) {
+      const text = english ? due + ' today' : '今天 ' + due + ' 项待办';
+      const agenda = button(text, () => { planFilter = 'today'; setTab('todos'); }, 'brief-link', 'calendar');
+      if (overdue) agenda.append(el('span', 'late', english ? overdue + ' overdue' : overdue + ' 项逾期'));
+      brief.append(agenda);
+    }
+    if (inboxCount) brief.append(button(english ? inboxCount + ' in inbox' : inboxCount + ' 条随笔待整理', () => {
+      memoFilter = 'inbox'; setTab('memos');
+    }, 'brief-link', 'inbox'));
+    brief.hidden = !brief.childElementCount;
+  }
+  focusTimer.refresh();
+  const matches = $('other-results');
+  matches.hidden = true;
+  if (query && !selectMode && view !== 'archived' && view !== 'trash') {
+    const results = active.filter(note => matchesQuery(note));
+    const counts = { notes:0, memos:0, todos:0 };
+    for (const note of results) {
+      const kind = noteKind(note);
+      counts[kind === 'todo' ? 'todos' : kind === 'memo' ? 'memos' : 'notes']++;
+    }
+    const labels = { notes:'全部笔记', memos:'随笔', todos:'待办' };
+    matches.replaceChildren();
+    for (const [target, count] of Object.entries(counts)) {
+      const scoped = view !== 'all' || (tab === 'memos' && memoFilter !== 'all') || (tab === 'todos' && planFilter !== 'all');
+      if (!count || (target === tab && !scoped)) continue;
+      const link = button(t(labels[target]) + ' ' + count, () => {
+        const value = $('search').value;
+        planFilter = memoFilter = 'all';
+        navigate(target, 'all', value);
+      }, 'result-link', 'search');
+      matches.append(link);
+    }
+    matches.hidden = !matches.childElementCount;
+  }
+  $('today-label').dateTime = dayKey();
+  $('today-label').textContent = new Intl.DateTimeFormat(locale(), { month: 'long', day: 'numeric', weekday: 'short' }).format(new Date());
+}
+function updateCardText(note, title, preview) {
+  const kind = noteKind(note);
+  let text = kind === 'mindmap' ? mindmapPreview(note.body) : previewBody(note.body);
+  if (kind === 'note') text = compactTablePreview(text);
+  const fromBody = kind === 'note' && !note.title.trim() && Boolean(text);
+  title.classList.toggle('note-lead', fromBody);
+  if (fromBody) {
+    const end = text.indexOf('\n');
+    title.textContent = end < 0 ? text : text.slice(0, end).trim();
+    preview.textContent = end < 0 ? '' : text.slice(end + 1).trimStart();
+  } else {
+    title.textContent = note.title || t(kind === 'memo' ? '无标题随笔' : kind === 'mindmap' ? '未命名思维笔记' : '未命名笔记');
+    preview.textContent = text || t(kind === 'mindmap' ? '思维笔记' : note.body.includes('surge-blob:') ? '附件' : '空白笔记');
+  }
+  preview.hidden = !preview.textContent;
+}
+// The list is hidden while typing. Preserve its card for the closing animation
+// and reorder/filter once in closeEditor, not on every keystroke.
+function updateEditorCard(id) {
+  if (id !== current || $('editor').hidden) return false;
+  const card = $('notes').querySelector('[data-note-id="' + CSS.escape(id) + '"]');
+  if (card) updateCardText(notes.get(id), card.querySelector('h3'), card.querySelector('p'));
+  updateNoteLinks();
+  return true;
 }
 function render() {
+  links = indexLinks(notes);
+  updateNavigation();
   const folders = allFolders();
   const categoryRow = (folder, mobile = false) => {
     const row = document.createElement('div');
@@ -272,13 +403,12 @@ function render() {
     label.textContent = folder;
     if (mobile) button.textContent = folder;
     else {
-      button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1.5M3 9.5h18v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
-      button.append(label);
+      button.append(icon('folder'), label);
     }
     button.onclick = () => setView(folder);
     const actions = document.createElement('button');
     actions.className = 'category-actions';
-    actions.textContent = '⋯';
+    actions.append(icon('more'));
     actions.setAttribute('aria-label', `操作“${folder}”分类`);
     actions.onclick = () => openFolderManageDialog(folder);
     row.append(button, actions);
@@ -291,28 +421,37 @@ function render() {
     const button = document.createElement('button');
     button.textContent = ['all', '__uncategorized__'].includes(value) ? t(label) : label;
     button.classList.toggle('active', view === value);
+    button.setAttribute('aria-pressed',String(view === value));
     button.onclick = () => setView(value);
     return button;
   }));
   const managementView = view === 'trash' || view === 'archived';
-  $('category-strip').hidden = managementView || tab !== 'notes';
+  $('category-strip').hidden = managementView || tab !== 'notes' || (!folders.length && view === 'all');
   renderCategoryPanel(folders);
   document.querySelectorAll('.nav').forEach(button => {
     if (button.dataset.tab) return;
     button.classList.toggle('active', tab === 'notes' && button.dataset.view === view);
   });
   document.querySelectorAll('[data-tab]').forEach(button => button.classList.toggle('active', button.dataset.tab === tab));
-  const name = tab === 'todos' ? '待办' : tab === 'memos' ? '随笔' : viewName();
-  for (const id of ['view-title', 'breadcrumbs']) {
-    $(id).toggleAttribute('data-user-content', tab === 'notes' && !['all', 'pinned', 'trash', 'archived', '__uncategorized__'].includes(view));
-    $(id).textContent = name;
+  for (const node of document.querySelectorAll('.nav, .tabbar button')) {
+    if (node.classList.contains('active')) node.setAttribute('aria-current', 'page');
+    else node.removeAttribute('aria-current');
   }
+  const name = tab === 'todos' ? '待办计划' : tab === 'memos' ? '随笔' : viewName();
+  $('view-title').toggleAttribute('data-user-content', tab === 'notes' && !['all', 'pinned', 'trash', 'archived', '__uncategorized__'].includes(view));
+  $('view-title').textContent = name;
+  $('app').dataset.section = tab;
+  $('capture').hidden = managementView || tab === 'todos' || selectMode;
+  $('filters').hidden = tab === 'notes';
+  $('week').hidden = true;
+  if (!$('settings-panel').hidden) importReview.updateUndo();
   $('trash-back').hidden = !managementView;
   $('mobile-folders').hidden = tab !== 'notes';
   $('search').placeholder = tab === 'todos' ? '搜索待办' : tab === 'memos' ? '搜索随笔' : '搜索笔记';
   $('new-note').hidden = managementView || tab === 'memos';
-  $('new-note').textContent = tab === 'todos' ? '新建待办' : '新建笔记';
-  $('fab').hidden = managementView || tab === 'memos';
+  $('search').setAttribute('aria-label', $('search').placeholder);
+  $('create-label').textContent = tab === 'todos' ? '新建待办' : '新建笔记';
+  $('fab').hidden = managementView;
   $('tabbar').hidden = managementView || selectMode;
   $('batch-bar').hidden = !selectMode;
   $('batch-count').textContent = `已选 ${selectedNotes.size} 项`;
@@ -329,40 +468,65 @@ function render() {
   $('notes').hidden = tab !== 'notes';
   $('todos').hidden = tab !== 'todos';
   $('memos').hidden = tab !== 'memos';
-  $('fab').setAttribute('aria-label', tab === 'todos' ? '新建待办' : '新建笔记');
+  $('fab').setAttribute('aria-label', tab === 'todos' ? '新建待办' : tab === 'memos' ? '记录随笔' : '新建笔记');
   const list = activeNotes();
   $('clear-trash').hidden = view !== 'trash' || ![...notes.values()].some(note => note.deleted && !note.purged && !isFolderRecord(note));
-  $('count').textContent = list.length + (view === 'trash' ? ' 项内容' : view === 'archived' ? ' 条已归档' : tab === 'todos' ? ' 组待办' : tab === 'memos' ? ' 条随笔' : ' 条笔记');
+  const total = list.length;
+  $('count').textContent = view === 'trash' ? total + ' 项内容' : view === 'archived' ? total + ' 条已归档' :
+    tab === 'todos' ? total + ' 组待办 · ' + list.filter(note => !todoDone(note)).length + ' 未完成' :
+    tab === 'memos' ? total + ' 条随笔 · ' + list.filter(note => inInbox(note, links)).length + ' 待整理' : total + ' 条笔记';
   $('empty').hidden = list.length > 0;
-  $('empty').textContent = tab === 'todos' ? '还没有待办' : tab === 'memos' ? '还没有随笔' : view === 'archived' ? '还没有归档笔记' : '还没有笔记';
+  if (tab === 'notes' && !list.length) {
+    if (query) noMatches(clearSearch);
+    else if (managementView) renderEmpty(view === 'trash' ? '回收站是空的' : '还没有归档记录', '', view === 'trash' ? 'trash' : 'archive');
+    else renderEmpty('还没有笔记', '新建一篇笔记，或在上方随手记下想法。', 'note', '新建笔记', createNote);
+  }
   $('notes').classList.toggle('list', layout === 'list');
-  $('layout-toggle').innerHTML = layout === 'list' ? gridIcon : listIcon;
+  $('layout-toggle').replaceChildren(icon(layout === 'list' ? 'grid' : 'list'));
   $('layout-toggle').title = layout === 'list' ? '切换为宫格' : '切换为列表';
   $('layout-toggle').setAttribute('aria-label', $('layout-toggle').title);
   $('layout-toggle').setAttribute('aria-pressed', String(layout === 'grid'));
   $('layout-toggle').hidden = tab === 'todos' || tab === 'memos';
   $('sync-now').hidden = !server;
-  $('notes').replaceChildren(...(tab === 'notes' ? list : []).map(note => {
+  const appendCards = pageCards(JSON.stringify([tab, view, query, memoFilter, planFilter, weekDay]), t('加载更多'));
+  $('notes').replaceChildren();
+  if (tab === 'notes') appendCards($('notes'), 'notes', list, note => {
     const button = document.createElement('button');
     button.className = 'note-card';
     button.dataset.noteId = note.id;
-    button.dataset.background = note.background || 'paper';
+    button.dataset.background = backgroundColor(note);
     button.classList.toggle('selecting', selectMode);
     button.classList.toggle('selected', selectedNotes.has(note.id));
     if (selectMode) button.setAttribute('aria-pressed', String(selectedNotes.has(note.id)));
     if (selectMode) { const circle = document.createElement('span'); circle.className = 'select-circle'; circle.setAttribute('aria-hidden', 'true'); button.append(circle); }
     const title = document.createElement('h3');
-    title.textContent = note.title || t(noteKind(note) === 'memo' ? '无标题随笔' : noteKind(note) === 'mindmap' ? '未命名思维笔记' : '未命名笔记');
     const preview = document.createElement('p');
-    preview.textContent = noteKind(note) === 'mindmap' ? (mindmapPreview(note.body) || t('思维笔记')) : previewBody(note.body) || t(note.body.includes('surge-blob:') ? '附件' : '空白笔记');
+    updateCardText(note, title, preview);
     const footer = document.createElement('footer');
     const date = document.createElement('span');
     date.textContent = niceDate(note.updatedAt);
     const tag = document.createElement('span');
-    tag.className = note.pinned ? 'pin' : '';
-    if (note.pinned) { tag.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 3 8 0-1 6 3 3v2H6v-2l3-3-1-6Zm4 11v7"/></svg>'; tag.setAttribute('aria-label', '置顶'); }
-    else tag.textContent = noteKind(note) === 'memo' ? t('随笔') : noteKind(note) === 'mindmap' ? t('思维笔记') : noteKind(note) === 'todo' ? t('待办') : note.folder;
-    footer.append(date, tag);
+    tag.className = 'note-tag';
+    if (note.pinned) {
+      const pin = el('span', 'pin');
+      pin.setAttribute('aria-label', t('置顶'));
+      pin.append(icon('pin'));
+      button.append(pin);
+      button.classList.add('pinned');
+    }
+    const kind = noteKind(note);
+    const label = kind === 'memo' ? t('随笔') : kind === 'mindmap' ? t('思维笔记') : kind === 'todo' ? t('待办') : note.folder;
+    if (label) tag.append(icon(kind === 'note' ? 'folder' : kind), userText(label));
+    footer.append(date);
+    if (links.has(note.id)) {
+      const related = links.get(note.id);
+      const progress = related.filter(todoDone).length + '/' + related.length;
+      const chip = el('span', 'link-count');
+      chip.setAttribute('aria-label', t('待办') + ' ' + progress);
+      chip.append(icon('todo'), el('span', 'link-label', t('待办')), progress);
+      footer.append(chip);
+    }
+    if (label) footer.append(tag);
     button.append(title, preview, footer);
     let hold, held = false, startX = 0, startY = 0;
     button.onpointerdown = event => {
@@ -401,79 +565,31 @@ function render() {
       if (dx < 0) { held = true; setTimeout(() => { held = false; }, 0); }
     });
     button.addEventListener('pointercancel', () => { swipeStart = null; });
-    restore.onclick = () => changeNote(note.id, 'deleted', false);
-    remove.onclick = () => { if (confirm(`彻底删除“${note.title || t(noteKind(note) === 'memo' ? '无标题随笔' : '未命名笔记')}”？此操作无法撤销。`)) purgeNote(note.id); };
+    restore.onclick = () => saveGroup([{ id:note.id, fields:{ deleted:false } }], { expected:new Map([[note.id,note.stamps]]) })
+      .catch(error => toast(failureText(error)));
+    remove.onclick = () => { if (confirm(t(`彻底删除“${note.title || t(noteKind(note) === 'memo' ? '无标题随笔' : '未命名笔记')}”？此操作无法撤销。`))) purgeNotes([note.id]).catch(error => toast(failureText(error))); };
     return wrapper;
-  }));
-  const renderTodoCard = note => {
-    const items = todoItems(note);
-    if (!items.length && note.title) items.push({ text: note.title, done: false });
-    const done = items.filter(item => item.done).length;
-    const checklist = todoIsChecklist(note, items);
-    const card = document.createElement('article');
-    card.className = 'todo-card' + (checklist ? ' checklist' : ' simple') + (items.length && done === items.length ? ' completed' : '');
-    card.dataset.noteId = note.id;
-    const head = document.createElement('div');
-    head.className = 'todo-card-head';
-    const all = document.createElement('input');
-    all.type = 'checkbox';
-    all.checked = !!items.length && done === items.length;
-    all.setAttribute('aria-label', checklist ? '完成整组待办' : '完成待办');
-    all.onchange = () => changeNote(note.id, 'body', todoBody(items.map(item => ({ ...item, done: all.checked }))));
-    const title = document.createElement('button');
-    title.className = 'todo-card-title';
-    title.innerHTML = `<strong></strong><small></small>`;
-    title.querySelector('strong').textContent = note.title || '未命名待办';
-    title.querySelector('small').textContent = todoReminderText(note.reminderAt, note.reminderRule, note.reminderLunar, done === items.length);
-    title.querySelector('small').hidden = !note.reminderAt;
-    title.onclick = () => openTodoEditor(note.id);
-    const progress = document.createElement('span');
-    progress.className = 'todo-progress';
-    progress.textContent = `${done} / ${items.length}`;
-    progress.hidden = !checklist;
-    const expanded = todoExpanded.has(note.id);
-    const expand = document.createElement('button');
-    expand.className = 'todo-expand';
-    expand.setAttribute('aria-label', expanded ? '收起待办' : '展开待办');
-    expand.setAttribute('aria-expanded', String(expanded));
-    expand.innerHTML = chevronIcon;
-    expand.hidden = !checklist;
-    expand.onclick = () => { todoExpanded.has(note.id) ? todoExpanded.delete(note.id) : todoExpanded.add(note.id); render(); };
-    head.append(all, title, progress, expand);
-    card.append(head);
-    if (checklist && todoExpanded.has(note.id)) {
-      const children = document.createElement('div');
-      children.className = 'todo-card-items';
-      items.forEach((item, index) => {
-        const row = document.createElement('label');
-        const check = document.createElement('input');
-        check.type = 'checkbox'; check.checked = item.done;
-        check.onchange = () => changeNote(note.id, 'body', todoBody(items.map((entry, i) => i === index ? { ...entry, done: check.checked } : entry)));
-        const text = document.createElement('span');
-        text.textContent = item.text;
-        row.append(check, text);
-        children.append(row);
-      });
-      card.append(children);
-    }
-    return card;
-  };
-  const todoList = tab === 'todos' ? list : [];
-  const openTodos = todoList.filter(note => { const items = todoItems(note); return !items.length || items.some(item => !item.done); });
-  const completedTodos = todoList.filter(note => { const items = todoItems(note); return items.length && items.every(item => item.done); }).sort((a, b) => b.updatedAt - a.updatedAt);
-  const completedSection = document.createElement('section');
-  completedSection.className = 'todo-completed-section';
-  if (completedTodos.length) {
-    const toggle = document.createElement('button');
-    toggle.className = 'todo-completed-toggle';
-    toggle.innerHTML = `${chevronIcon}<span>已完成 ${completedTodos.length}</span>`;
-    toggle.setAttribute('aria-expanded', String(completedTodosOpen));
-    toggle.onclick = () => { completedTodosOpen = !completedTodosOpen; render(); };
-    completedSection.append(toggle);
-    if (completedTodosOpen) completedSection.append(...completedTodos.map(renderTodoCard));
-  }
-  $('todos').replaceChildren(...openTodos.map(renderTodoCard), completedSection);
-  $('memo-list').replaceChildren(...(tab === 'memos' ? list : []).map(renderMemoCard));
+  });
+  if (tab === 'todos') {
+    renderPlans(list, {
+      appendCards,
+      filter: planFilter, selectedDay: weekDay, query, clear: clearSearch, create: createForTab, expanded: todoExpanded, doneOpen: completedTodosOpen,
+      assign: assignUnscheduled, setFilter: setPlanFilter, selectDay: day => { weekDay = day; render(); },
+      expand: id => { todoExpanded.has(id) ? todoExpanded.delete(id) : todoExpanded.add(id); render(); },
+      toggleDone: () => { completedTodosOpen = !completedTodosOpen; render(); },
+      check: toggleTasks, openTask: openTodoEditor, schedule: openSchedule, source: availableSource, openSource, reminder: todoReminderText
+    });
+  } else $('todos').replaceChildren();
+  if (tab === 'memos') {
+    renderMemos(list, {
+      appendCards,
+      filter: memoFilter, setFilter: filter => { memoFilter = filter; render(); },
+      links, query, clear: clearSearch, openTask: openTodoEditor, change: changeMemo, edit: openMemoEditor,
+      file: note => changeMemo(note, 'background', memoFileValue(note, !memoFiled(note))),
+      create: source => openTodoEditor(null, source), time: memoDate
+    });
+  } else $('memo-list').replaceChildren();
+  if (current && !$('editor').hidden) updateNoteLinks();
   updateFolderSelect(folders);
   updateMemoSubmit();
 }
@@ -490,23 +606,30 @@ function openCategoryPanel() {
   $('mobile-folders').setAttribute('aria-expanded', 'true');
   renderCategoryPanel(allFolders());
 }
-async function persistFolders() {
-  await putMeta(db, 'folders', await encryptValue(key, folderCatalog));
+function newFolder(name, pinned = false) {
+  return { id: crypto.randomUUID(), fields: { body: folderRecordBody, title: name, ...(pinned && { pinned }) } };
 }
-async function createFolderRecord(name) {
-  const id = crypto.randomUUID();
-  await save(id, 'body', folderRecordBody);
-  await save(id, 'title', name);
-  await save(id, 'updatedAt', Date.now());
-  return id;
+// Rename, move and file as one operation so quota failures cannot split a
+// category in half. Check only persisted records. Blank editor drafts stay local.
+async function saveGroup(changes, options = {}) {
+  const expected = new Map();
+  const now = Date.now();
+  const patches = changes.map(({ id, fields }) => {
+    const note = notes.get(id);
+    if (note) expected.set(id, note.stamps);
+    return { id, fields: { ...fields, updatedAt: now } };
+  });
+  return saveChanges(patches, { expected, ...options });
 }
-async function setCategoryPinned(name, pinned) {
-  let records = categoryRecords(name);
-  if (!records.length) {
-    const id = await createFolderRecord(name);
-    records = [notes.get(id)];
+function folderChanges(names, nextName) {
+  const changes = [];
+  for (const note of notes.values()) {
+    if (note.purged || note.id === draftId) continue;
+    if (isFolderRecord(note)) {
+      if (!note.deleted && names.has(note.title)) changes.push({ id: note.id, fields: nextName ? { title: nextName } : { deleted: true } });
+    } else if (names.has(note.folder)) changes.push({ id: note.id, fields: { folder: nextName } });
   }
-  for (const record of records) if (!!record.pinned !== pinned) await changeNote(record.id, 'pinned', pinned);
+  return changes;
 }
 function openFolderDialog(mode = 'create', oldName = '', assignId = null) {
   folderDialogMode = mode;
@@ -528,7 +651,16 @@ function openFolderManageDialog(folder) {
   edit.onclick = () => { $('folder-manage-dialog').close(); openFolderDialog('rename', folder); };
   const remove = document.createElement('button');
   remove.type = 'button'; remove.className = 'delete'; remove.textContent = '删除';
-  remove.onclick = async () => { if (await deleteFolder(folder)) $('folder-manage-dialog').close(); };
+  $('folder-manage-error').textContent = '';
+  remove.onclick = async () => {
+    if (!confirm(t(`删除“${folder}”分类？其中的笔记会移到未分类。`))) return;
+    remove.disabled = true;
+    try {
+      await removeFolders(new Set([folder]));
+      $('folder-manage-dialog').close();
+    } catch (error) { $('folder-manage-error').textContent = failureText(error); }
+    finally { remove.disabled = false; }
+  };
   row.append(edit, remove);
   $('folder-manage-list').replaceChildren(row);
   if (!$('folder-manage-dialog').open) $('folder-manage-dialog').showModal();
@@ -540,58 +672,56 @@ async function saveFolder(event) {
   if (!name) { $('folder-error').textContent = '输入分类名称'; return; }
   if (['all', 'pinned', 'trash', 'archived', '__new__', '__uncategorized__'].includes(name)) { $('folder-error').textContent = '请换一个分类名称'; return; }
   if (allFolders().includes(name) && name !== renameFrom) { $('folder-error').textContent = '分类已存在'; return; }
-  if (folderDialogMode === 'rename') {
-    folderCatalog = folderCatalog.filter(folder => folder !== renameFrom);
-    const records = [...notes.values()].filter(note => !note.deleted && isFolderRecord(note) && note.title === renameFrom);
-    if (records.length) {
-      for (const record of records) await changeNote(record.id, 'title', name);
-    } else await createFolderRecord(name);
-    if (view === renameFrom) view = name;
-    await persistFolders();
-    for (const note of [...notes.values()].filter(note => !isFolderRecord(note) && note.folder === renameFrom)) await changeNote(note.id, 'folder', name);
-    categorySelectMode = false;
-    selectedCategories.clear();
-    render();
-  } else {
-    await createFolderRecord(name);
-    if (folderAssignId) await changeNote(folderAssignId, 'folder', name); else setView(name);
+  if ($('folder-save').disabled) return;
+  $('folder-save').disabled = true;
+  try {
+    if (folderDialogMode === 'rename') {
+      if (name !== renameFrom) {
+        const changes = folderChanges(new Set([renameFrom]), name);
+        if (!categoryRecords(renameFrom).length) changes.push(newFolder(name));
+        await saveGroup(changes);
+        if (view === renameFrom) view = name;
+      }
+      categorySelectMode = false;
+      selectedCategories.clear();
+      render();
+    } else {
+      const target = folderAssignId;
+      const changes = [newFolder(name)];
+      if (target && target !== draftId) changes.push({ id: target, fields: { folder: name } });
+      await saveGroup(changes);
+      if (target && target === draftId) await changeNote(target, 'folder', name);
+      if (!target) setView(name);
+    }
+    $('folder-dialog').close();
+  } catch (error) { $('folder-error').textContent = failureText(error); }
+  finally { $('folder-save').disabled = false; }
+}
+async function removeFolders(names) {
+  await saveGroup(folderChanges(names, ''));
+  if (names.has(view)) view = 'all';
+  render();
+}
+function navigate(toTab, toView, search = '') {
+  const changed = tab !== toTab || view !== toView;
+  discardDraft();
+  exitSelection();
+  tab = toTab;
+  view = toView;
+  current = null;
+  $('editor').hidden = true;
+  closeCategoryPanel();
+  if (changed) {
+    $('search').value = search;
+    query = search.trim().toLowerCase();
+    document.querySelector('.main').scrollTop = 0;
+    window.scrollTo(0, 0);
   }
-  $('folder-dialog').close();
-}
-async function deleteFolder(folder) {
-  if (!confirm(`删除“${folder}”分类？其中的笔记会移到未分类。`)) return false;
-  await removeFolder(folder);
   render();
-  return true;
+  fitCapture();
 }
-async function removeFolder(folder) {
-  folderCatalog = folderCatalog.filter(name => name !== folder);
-  await persistFolders();
-  for (const record of [...notes.values()].filter(note => !note.deleted && isFolderRecord(note) && note.title === folder)) await changeNote(record.id, 'deleted', true);
-  for (const note of [...notes.values()].filter(note => !isFolderRecord(note) && note.folder === folder)) await changeNote(note.id, 'folder', '');
-  if (view === folder) view = 'all';
-  $('folder-dialog').close();
-}
-function setView(next) {
-  discardDraft();
-  exitSelection();
-  view = next;
-  tab = 'notes';
-  current = null;
-  $('editor').hidden = true;
-  closeCategoryPanel();
-  render();
-}
-function setTab(next) {
-  discardDraft();
-  exitSelection();
-  tab = next;
-  if (next === 'todos' || next === 'memos') view = 'all';
-  current = null;
-  $('editor').hidden = true;
-  closeCategoryPanel();
-  render();
-}
+function setView(next) { navigate('notes', next); }
+function setTab(next) { navigate(next, 'all'); }
 function exitSelection() {
   selectMode = false;
   selectedNotes.clear();
@@ -606,31 +736,118 @@ function openMoveDialog(ids) {
     option.textContent = folder || t('未分类');
     return option;
   }));
+  $('move-error').textContent = '';
   $('move-folder').value = notes.get(moveTargets[0])?.folder || '';
-  $('more-menu').hidden = true;
+  showEditorMenu();
   $('move-dialog').showModal();
 }
-function save(id, field, value) {
-  writeQueue = writeQueue.catch(() => {}).then(async () => {
-    if (!key) return;
-    const op = await makeOp(key, actor, ++clock, id, field, value);
-    await putOps(db, [{ ...op, localPending: true }]);
-    const note = notes.get(id) || { id, title: '', body: '', folder: '', pinned: false, archived: false, deleted: false, purged: false, kind: 'note', reminderAt: 0, background: 'paper', updatedAt: 0 };
-    note[field] = value;
-    notes.set(id, note);
-    $('save-state').textContent = '已保存在本机';
-    render();
-    if (noteKind(note) === 'todo' && ['title', 'body', 'reminderAt', 'reminderRule', 'reminderLunar', 'deleted', 'purged', 'archived'].includes(field)) queueReminderSync();
-    scheduleSync();
+function enqueueWrite(action) {
+  const result = writeQueue.then(action);
+  // A failed transaction is reported to its caller. Later writes and sync can
+  // still run, but see only changes that have actually committed.
+  writeQueue = result.catch(() => {});
+  return result;
+}
+function failureText(error) {
+  return t(error?.code === 'STALE' ? '内容已变化，请刷新后重试' : '保存失败，请检查本机空间后重试');
+}
+function saveChanges(changes, options = {}) {
+  return enqueueWrite(async () => {
+    // A different tab may have advanced the device clock. Read its committed
+    // state before retrying, retaining the versions used by every preview.
+    for (let attempt = 0; ; attempt++) {
+      try { return await writeChanges(changes, options); }
+      catch (error) {
+        if (error.code !== 'STALE' || attempt === 2 || options.protectSources) throw error;
+        const latest = await readVault(db);
+        if (!sameVault(latest) || latest.clock === revision) throw error;
+        const state = await materialize(latest.ops, key);
+        // A new editor draft has not reached the log at this point.
+        if (current && notes.has(current) && !notes.get(current).stamps?.kind && !state.notes.has(current)) {
+          state.notes.set(current, notes.get(current));
+        }
+        notes = state.notes;
+        revision = latest.clock;
+        clock = Math.max(clock, state.maxClock, revision || 0);
+        render();
+      }
+    }
   });
-  return writeQueue;
+}
+async function writeChanges(changes, options) {
+  let expectedIds;
+  if (options.protectSources) {
+    const ops = await allOps(db);
+    const state = await materialize(ops, key);
+    const currentLinks = indexLinks(state.notes);
+    if (changes.some(change => currentLinks.has(change.id) || focusTimer.active(change.id))) {
+      throw Object.assign(new Error('A new task references this source'), { code: 'STALE' });
+    }
+    expectedIds = ops.map(op => op.id);
+    clock = Math.max(clock, state.maxClock);
+  }
+  const editing = options.editorText;
+  if (editing && retryEdits.has(editing)) changes[0].fields = { ...retryEdits.get(editing), ...changes[0].fields };
+  if (editing && editorBaseline && editing === current) {
+    const previous = notes.get(editing);
+    const modified = Object.keys(changes[0].fields).filter(name => name === 'title' || name === 'body');
+    // A remote save can refresh the list while the caret is in this editor.
+    // Never let the next keystroke silently overwrite the newer text.
+    if (editorConflict || [...modified, 'deleted', 'purged'].some(name => {
+      const before = editorBaseline.stamps?.[name], after = previous?.stamps?.[name];
+      return before?.clock !== after?.clock || before?.actor !== after?.actor;
+    })) {
+      editorConflict = true;
+      throw staleWrite();
+    }
+  }
+  const batch = await prepareChanges(notes, changes, key, actor, clock);
+  const { meta, expectedMeta, expected, remember } = options;
+  const updates = { ...meta };
+  let undo;
+  if (remember) {
+    undo = { at: Date.now(), entries: Array.from(batch.next, ([id, note]) => ({ id, stamps: note.stamps })) };
+    updates.aiUndo = await encryptValue(key, undo);
+  }
+  const purge = options.purge && purgeSet(new Set(batch.next.keys()), notes, notes);
+  await commitOps(db, batch.ops, {
+    ...vaultGuard(), expected, expectedIds, purge,
+    meta: { ...updates, clock: batch.clock }, expectedMeta: { ...expectedMeta, clock: revision }
+  });
+  clock = revision = batch.clock;
+  if ('aiUndo' in updates) { undoCipher = updates.aiUndo ?? undefined; aiUndo = undo; }
+  if ('memoDraft' in updates) memoDraft = updates.memoDraft ?? undefined;
+  for (const [id, note] of batch.next) {
+    notes.set(id, purge ? { ...emptyNote(id), purged: true, stamps: { purged: note.stamps.purged } } : note);
+  }
+  $('save-state').textContent = '已保存在本机';
+  if (editing) {
+    retryEdits.delete(editing);
+    if (editing === current) {
+      $('retry-save').hidden = true;
+      if (editorBaseline) {
+        const stamps = { ...editorBaseline.stamps };
+        for (const name of Object.keys(changes[0].fields)) stamps[name] = notes.get(editing).stamps[name];
+        editorBaseline = { ...editorBaseline, stamps };
+      }
+    }
+  }
+  if (purge || [...batch.next.values()].some(note => noteKind(note) === 'todo')) queueReminderSync();
+  if (!editing || 'kind' in changes[0].fields || !updateEditorCard(editing)) render();
+  scheduleSync();
+  return batch.next;
+}
+function saveFields(id, fields, options) {
+  return saveChanges([{ id, fields }], options);
 }
 function scheduleSync() {
   if (!server) { status('仅本机'); return; }
   clearTimeout(syncTimer);
+  if (!syncing) status('等待同步');
   syncTimer = setTimeout(sync, 1200);
 }
 async function changeNote(id, field, value) {
+  const fields = {};
   if (draftId === id) {
     if (field !== 'title' && field !== 'body') {
       notes.get(id)[field] = value;
@@ -639,23 +856,57 @@ async function changeNote(id, field, value) {
     }
     if (!String(value).trim()) return;
     draftId = null;
-    const kind = notes.get(id)?.kind;
-    const folder = notes.get(id)?.folder;
-    const pinned = notes.get(id)?.pinned;
-    draftCommit = (async () => {
-      if (kind && kind !== 'note') await save(id, 'kind', kind);
-      if (folder && field !== 'folder') await save(id, 'folder', folder);
-      if (pinned) await save(id, 'pinned', true);
-    })();
+    const draft = notes.get(id);
+    fields.kind = draft.kind;
+    if (draft.folder) fields.folder = draft.folder;
+    if (draft.pinned) fields.pinned = true;
+    if (draft.background !== 'paper') fields.background = draft.background;
   }
-  await draftCommit;
-  await save(id, field, value);
-  if (field !== 'updatedAt') await save(id, 'updatedAt', Date.now());
+  fields[field] = value;
+  if (field !== 'updatedAt') fields.updatedAt = Date.now();
+  const editorText = current === id && !$('editor').hidden && (field === 'title' || field === 'body');
+  try {
+    await saveFields(id, fields, { editorText: editorText && id });
+  } catch (error) {
+    if (editorText) {
+      retryEdits.set(id, { ...retryEdits.get(id), ...fields });
+      $('retry-save').textContent = editorConflict ? '内容冲突，另存副本' : '保存失败，点击重试';
+      $('retry-save').hidden = false;
+      $('save-state').textContent = failureText(error);
+      return;
+    }
+    $('save-state').textContent = failureText(error);
+    toast(failureText(error));
+    throw error;
+  }
   if (current === id) {
     const note = notes.get(id);
     $('edit-date').textContent = editDate(note.updatedAt, $('note-body').textContent.length);
   }
 }
+$('retry-save').onclick = async () => {
+  const id = current;
+  if (!retryEdits.has(id)) return;
+  $('retry-save').disabled = true;
+  try {
+    if (editorConflict) {
+      const copy = crypto.randomUUID();
+      await saveFields(copy, {
+        kind: 'note', title: ($('note-title').value || t('未命名笔记')) + ' · ' + t('副本'),
+        body: serializeMarkdown($('note-body')), folder: editorBaseline.folder || '',
+        background: editorBaseline.background, updatedAt: Date.now()
+      }, { expected: new Map() });
+      retryEdits.delete(id);
+      openEditor(copy);
+      toast('已另存为副本，原笔记已保留');
+    } else await saveFields(id, { updatedAt: Date.now() }, { editorText: id });
+  }
+  catch (error) { toast(failureText(error)); }
+  finally { $('retry-save').disabled = false; }
+};
+window.addEventListener('beforeunload', event => {
+  if (retryEdits.size) { event.preventDefault(); event.returnValue = true; }
+});
 function discardDraft() {
   if (draftId) notes.delete(draftId);
   draftId = null;
@@ -666,7 +917,8 @@ function createNote() {
   discardDraft();
   draftId = id;
   draftUntouched = true;
-  notes.set(id, { id, title: '', body: '', folder: ['all', 'pinned', 'trash', 'archived', '__uncategorized__'].includes(view) ? '' : view, pinned: false, archived: false, deleted: false, purged: false, kind: 'note', reminderAt: 0, background: 'paper', updatedAt: Date.now() });
+  const folder = ['all', 'pinned', 'trash', 'archived', '__uncategorized__'].includes(view) ? '' : view;
+  notes.set(id, { ...emptyNote(id), folder, updatedAt: Date.now() });
   openEditor(id);
   $('create-mindmap-inline').hidden = false;
   $('note-title').focus();
@@ -681,41 +933,100 @@ function convertDraftToMindmap() {
   current = id;
   openMindmapEditor(null, null, id, true);
 }
-let memoSubmitReady = false;
-function updateMemoSubmit() {
+function fitCapture() {
   const input = $('memo-input');
-  const button = $('memo-submit');
-  if (!input || !button) return;
-  button.disabled = !input.value.trim();
+  if ($('capture').hidden) return;
+  input.style.height = 'auto';
+  input.style.height = Math.min(210, input.scrollHeight) + 'px';
+}
+function updateMemoSubmit() {
+  const empty = !$('memo-input').value.trim();
+  $('memo-submit').disabled = postingMemo || empty;
+  $('memo-plan').hidden = empty;
+  $('memo-plan').disabled = postingMemo;
+  $('capture').classList.toggle('writing', !!$('memo-input').value);
+}
+function persistDraft() {
+  const text = $('memo-input').value;
+  updateMemoSubmit();
+  fitCapture();
+  if (draftConflict) return;
+  enqueueWrite(async () => {
+    if ($('memo-input').value !== text || draftConflict) return;
+    const encrypted = text ? await encryptValue(key, text) : null;
+    await commitOps(db, [], { ...vaultGuard(), expectedMeta: { memoDraft }, meta: { memoDraft: encrypted } });
+    memoDraft = encrypted ?? undefined;
+    $('draft-status').textContent = text ? '草稿已保存在本机' : '';
+  }).catch(error => {
+    draftConflict = error.code === 'STALE';
+    $('draft-status').textContent = draftConflict ? '其他窗口已有草稿，本次输入请及时保存' : '草稿未保存，请重试';
+  });
+}
+async function changeMemo(note, field, value) {
+  try {
+    await saveFields(note.id, { [field]: value }, { expected: new Map([[note.id, note.stamps]]) });
+    if (field === 'background' || field === 'deleted') {
+      const saved = notes.get(note.id);
+      toast(t(field === 'deleted' ? '已移至回收站' : memoFiled(saved) ? '已整理' : '已放回收件箱'), '撤销', () =>
+        saveFields(note.id, { [field]: note[field] }, { expected: new Map([[note.id, saved.stamps]]) }));
+    }
+    return true;
+  } catch (error) {
+    if ($('memo-dialog').open) $('memo-error').textContent = failureText(error);
+    else toast(failureText(error));
+    return false;
+  }
 }
 function openMemoEditor(id) {
   const note = notes.get(id);
   if (!note) return;
   editingMemoId = id;
+  memoOriginal = note;
   $('memo-edit-text').value = note.body || '';
+  $('memo-edit-text').readOnly = !!note.deleted;
+  $('memo-error').textContent = '';
+  $('memo-restore').hidden = !note.deleted;
+  $('memo-unarchive').hidden = note.deleted || !note.archived;
+  $('memo-form').querySelector('[type=submit]').hidden = !!note.deleted;
   $('memo-dialog').showModal();
-  $('memo-edit-text').focus();
+  if (!note.deleted) $('memo-edit-text').focus();
 }
-async function submitMemo() {
+async function submitMemo(plan = false) {
   const input = $('memo-input');
   const body = input.value.trim();
-  if (!body) return;
+  if (!body || postingMemo) return;
   const id = crypto.randomUUID();
-  const now = Date.now();
-  input.value = '';
-  input.style.height = '';
+  postingMemo = true;
+  input.readOnly = true;
   updateMemoSubmit();
-  await save(id, 'kind', 'memo');
-  await save(id, 'body', body);
-  await save(id, 'updatedAt', now);
-}
-function createMindmap() {
-  const id = crypto.randomUUID();
-  discardDraft();
-  draftId = id;
-  notes.set(id, { id, title: '', body: '', folder: ['all', 'pinned', 'trash', 'archived', '__uncategorized__'].includes(view) ? '' : view, pinned: false, archived: false, deleted: false, purged: false, kind: 'mindmap', reminderAt: 0, background: 'paper', updatedAt: Date.now() });
-  current = id;
-  openMindmapEditor(null, null, id, true);
+  try {
+    await writeQueue;
+    const fields = { kind: 'memo', body, updatedAt: Date.now() };
+    const cleanup = draftConflict ? {} : { expectedMeta: { memoDraft }, meta: { memoDraft: null } };
+    // A draft in another tab should survive even when this capture is posted.
+    try { await saveFields(id, fields, cleanup); }
+    catch (error) {
+      if (error.code !== 'STALE' || draftConflict) throw error;
+      await saveFields(id, fields);
+    }
+    input.value = '';
+    $('draft-status').textContent = '';
+    draftConflict = localIssues.has('memoDraft');
+    memoDraft = undefined;
+    if (tab === 'memos') {
+      memoFilter = 'all';
+      clearSearch();
+    }
+    if (plan) openTodoEditor(null, notes.get(id));
+    else toast(t('已存为随笔'), '查看', () => openMemoEditor(id));
+  } catch (error) {
+    $('draft-status').textContent = failureText(error);
+  } finally {
+    postingMemo = false;
+    input.readOnly = false;
+    updateMemoSubmit();
+    fitCapture();
+  }
 }
 function focusTodoEditInput(row) {
   const input = row?.querySelector('input[type=text]');
@@ -731,7 +1042,7 @@ function addTodoEditItem(item = { text: '', done: false }, position = {}) {
   insert.className = 'todo-edit-insert';
   insert.setAttribute('aria-label', '在上方插入一项');
   insert.title = '在上方插入一项';
-  insert.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+  insert.append(icon('plus'));
   insert.onclick = () => focusTodoEditInput(addTodoEditItem(undefined, { before: row }));
   const check = document.createElement('input');
   check.type = 'checkbox';
@@ -742,9 +1053,33 @@ function addTodoEditItem(item = { text: '', done: false }, position = {}) {
   input.value = item.text;
   input.placeholder = '输入待办，回车添加下一项';
   input.setAttribute('aria-label', '待办内容');
+  input.onpaste = event => {
+    const copied = event.clipboardData?.getData('text/plain');
+    if (!copied || !/[\r\n]/.test(copied)) return;
+    const lines = taskLines(copied);
+    if (lines.length < 2) return;
+    event.preventDefault();
+    if (lines.length > 150) { $('todo-error').textContent = t('一次最多粘贴 150 项，请分段粘贴'); return; }
+    const prefix = input.value.slice(0, input.selectionStart), suffix = input.value.slice(input.selectionEnd);
+    const first = lines.shift();
+    input.value = prefix + first.text;
+    if (!prefix && !suffix) check.checked = first.done;
+    lines.at(-1).text += suffix;
+    let previous = row;
+    for (const item of lines) previous = addTodoEditItem(item, { after: previous });
+    focusTodoEditInput(previous);
+    $('todo-error').textContent = '';
+  };
   input.onkeydown = event => {
     if (event.isComposing || event.keyCode === 229) return;
-    if (event.key === 'Enter') { event.preventDefault(); focusTodoEditInput(addTodoEditItem(undefined, { after: row })); }
+    if (event.altKey && ['ArrowUp','ArrowDown'].includes(event.key)) {
+      event.preventDefault();
+      const up = event.key === 'ArrowUp';
+      const target = up ? row.previousElementSibling : row.nextElementSibling;
+      if (target) { if (up) target.before(row); else target.after(row); focusTodoEditInput(row); }
+      return;
+    }
+    if (event.key === 'Enter' && !event.defaultPrevented) { event.preventDefault(); focusTodoEditInput(addTodoEditItem(undefined, { after: row })); }
     else if (event.key === 'Backspace' && !input.value && $('todo-edit-items').children.length > 1) {
       event.preventDefault();
       const previous = row.previousElementSibling || row.nextElementSibling;
@@ -753,7 +1088,13 @@ function addTodoEditItem(item = { text: '', done: false }, position = {}) {
       focusTodoEditInput(previous);
     }
   };
-  row.append(insert, check, input);
+  const remove = button(t('删除此项'), () => {
+    const target = row.previousElementSibling || row.nextElementSibling;
+    if (target) { row.remove(); syncTodoEditorLayout(); focusTodoEditInput(target); }
+    else { input.value = ''; check.checked = false; input.focus(); }
+  }, 'icon-button remove-step', 'close', true);
+  row.append(insert, check, input, remove);
+  if (position.after) $('first-step').hidden = true;
   if (position.before) position.before.before(row);
   else if (position.after) position.after.after(row);
   else $('todo-edit-items').append(row);
@@ -766,32 +1107,170 @@ function syncTodoEditorLayout() {
   title.hidden = $('todo-edit-items').children.length < 2 && (!title.value.trim() || title.value.trim() === first);
   $('todo-dialog').classList.toggle('checklist', !title.hidden);
 }
-function openTodoEditor(id = null) {
+function dayOptions(node, field, value) {
+  field.value = value || '';
+  const days = [['', '不指定'], [dayKey(), '今天'], [shiftDay(dayKey(), 1), '明天']];
+  const refresh = () => {
+    for (const item of node.children) item.setAttribute('aria-pressed', String(item.dataset.day === field.value));
+  };
+  node.replaceChildren(...days.map(([day, label]) => {
+    const choice = button(t(label), () => { field.value = day; refresh(); });
+    choice.dataset.day = day;
+    return choice;
+  }));
+  field.oninput = refresh;
+  refresh();
+}
+function undoTask(note, saved, fields, message) {
+  const reverse = note ? Object.fromEntries(Object.keys(fields).map(name => [name, note[name]])) : { deleted: true, updatedAt: Date.now() };
+  toast(t(message), '撤销', () => saveFields(saved.id, reverse, { expected: new Map([[saved.id, saved.stamps]]) }));
+}
+async function toggleTasks(note, items) {
+  const fields = taskFields(note, { items });
+  try {
+    const saved = await saveFields(note.id, fields, { expected: new Map([[note.id, note.stamps]]) });
+    const task = saved.get(note.id);
+    undoTask(note, task, fields, todoDone(task) ? '待办已完成' : '待办已更新');
+  } catch (error) { render(); toast(failureText(error)); }
+}
+function assignUnscheduled(day, candidates) {
+  chooseUnscheduled(day, candidates, async selected => {
+    const expected = new Map(selected.map(note => [note.id, note.stamps]));
+    const changes = selected.map(note => ({ id:note.id, fields:{ background:planValue(note, { day }) } }));
+    const saved = await saveGroup(changes, { expected });
+    const count = selected.length;
+    toast(locale() === 'en' ? count + (count === 1 ? ' task scheduled' : ' tasks scheduled') : '已安排 ' + count + ' 项待办', '撤销', () =>
+      saveChanges(selected.map(note => ({ id:note.id, fields:{ background:note.background, updatedAt:note.updatedAt } })), {
+        expected:new Map([...saved].map(([id, note]) => [id, note.stamps]))
+      }));
+  }, failureText);
+}
+function openSchedule(note) {
+  const plan = planOf(note);
+  $('schedule-title').textContent = note.title;
+  $('schedule-error').textContent = '';
+  dayOptions($('schedule-options'), $('schedule-date'), plan.day);
+  $('schedule-hint').textContent = t(note.reminderAt ? '不指定计划日时，按提醒日期显示。改期不会更改提醒。' : '计划日仅用于安排，不会发送通知。');
+  const submit = $('schedule-save');
+  submit.onclick = async () => {
+    const day = $('schedule-date').value;
+    if (!$('schedule-date').validity.valid || (day && !validDay(day))) return $('schedule-date').reportValidity();
+    if (plan.day === day) return $('schedule-dialog').close();
+    submit.disabled = true;
+    try {
+      const fields = { background: planValue(note, { day }), updatedAt: Date.now() };
+      const result = await saveFields(note.id, fields, { expected: new Map([[note.id, note.stamps]]) });
+      $('schedule-dialog').close();
+      undoTask(note, result.get(note.id), fields, '计划日已更新');
+    } catch (error) { $('schedule-error').textContent = failureText(error); }
+    finally { submit.disabled = false; }
+  };
+  $('schedule-dialog').showModal();
+}
+$('schedule-cancel').onclick = () => $('schedule-dialog').close();
+function taskEditorState() {
+  const items = [...$('todo-edit-items').children].map(row => ({
+    done: row.querySelector('input[type=checkbox]').checked,
+    text: row.querySelector('input[type=text]').value.trim()
+  })).filter(item => item.text);
+  return {
+    items, sourceId:todoSourceId, title: $('todo-title').hidden ? '' : $('todo-title').value.trim(), day: $('todo-day').value,
+    reminderAt: $('todo-reminder').value ? new Date($('todo-reminder').value).getTime() : 0,
+    reminderRule: todoReminderRule, reminderLunar: todoReminderLunar
+  };
+}
+let initialTaskState = '';
+function requestTaskClose() {
+  if ($('todo-done').disabled) return;
+  if (JSON.stringify(taskEditorState()) === initialTaskState || confirm(t('要放弃未保存的待办修改吗？'))) $('todo-dialog').close();
+}
+function showTaskSource() {
+  const origin = todoSource || availableSource(todoSourceId);
+  const box = $('todo-source');
+  box.hidden = !todoSourceId;
+  $('link-source').hidden = !!todoSourceId || !!todoOriginal?.deleted;
+  box.replaceChildren();
+  if (box.hidden) return;
+  const heading = el('div', 'source-heading');
+  heading.append(el('strong', '', t(!origin ? '来源已移除' : noteKind(origin) === 'memo' ? '来自随笔' : '来自笔记')));
+  if (!todoOriginal?.deleted) heading.append(button(t('更换来源'), linkTask, 'change-source'));
+  box.append(heading);
+  if (origin) box.append(userText(sourceLabel(origin)));
+}
+function linkTask() {
+  const choices = Array.from(notes.values()).filter(note => availableSource(note.id));
+  chooseSource(choices, todoSourceId, previewBody, source => {
+    todoSource = source;
+    todoSourceId = source?.id || '';
+    showTaskSource();
+  });
+}
+$('link-source').onclick = linkTask;
+function openTodoEditor(id = null, source = null, selection = '') {
   const note = id ? notes.get(id) : null;
+  if (id && (!note || note.purged)) return;
   editingTodoId = id;
-  $('todo-dialog-heading').textContent = note ? '编辑待办' : '新建待办';
-  $('todo-title').value = note?.title || '';
+  todoOriginal = note;
+  todoSource = source;
+  const plan = planOf(note);
+  todoSourceId = source?.id || plan.sourceId;
+  showTaskSource();
+  $('todo-dialog-heading').textContent = note ? '编辑待办' : source ? '转为待办' : '新建待办';
+  $('todo-error').textContent = '';
   $('todo-edit-items').replaceChildren();
-  const items = note ? todoItems(note) : [];
-  if (note && !items.length && note.title) items.push({ text: note.title, done: false });
+  let items = note ? todoItems(note) : [];
+  let title = note?.title || '';
+  const extra = source && noteKind(source) === 'memo' && links.has(source.id);
+  let firstLine = '';
+  if (source && !extra) ({ items, title, firstLine = '' } = suggestTask(source, previewBody(source.body), selection));
+  $('first-step').hidden = !firstLine;
+  if (!items.length && title) items.push({ text: title, done: false });
+  $('todo-title').value = items.length === 1 && title === items[0].text ? '' : title;
   for (const item of items.length ? items : [{ text: '', done: false }]) addTodoEditItem(item);
   syncTodoEditorLayout();
+  if (firstLine) {
+    const toggle = $('first-step');
+    let included = true;
+    const update = () => { toggle.textContent = t(included ? '首行改作标题' : '首行也算待办'); };
+    update();
+    toggle.onclick = () => {
+      const head = $('todo-edit-items').firstElementChild;
+      if (included) {
+        $('todo-title').value = firstLine;
+        head.remove();
+      } else {
+        $('todo-title').value = '';
+        addTodoEditItem({ text:firstLine, done:false }, { before:head });
+      }
+      included = !included;
+      syncTodoEditorLayout();
+      update();
+    };
+  }
+  const defaultDay = tab !== 'todos' || note ? '' : planFilter === 'today' ? dayKey() : planFilter === 'week' ? weekDay : '';
+  dayOptions($('day-options'), $('todo-day'), plan.day || defaultDay);
   const when = note?.reminderAt || 0;
   $('todo-reminder').value = when ? new Date(when - new Date(when).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
   todoReminderRule = note?.reminderRule || 'none';
   todoReminderLunar = !!note?.reminderLunar;
   updateTodoDateText();
+  $('start-focus').hidden = !note || note.archived || note.deleted || todoDone(note);
+  $('focus-label').textContent = note && focusTimer.active(note.id) ? '查看计时' : '专注 25 分钟';
   $('todo-archive').hidden = !note || note.deleted;
   $('todo-archive').textContent = note?.archived ? '取消归档' : '归档';
   $('todo-delete').hidden = !note || note.deleted;
   $('todo-restore').hidden = !note?.deleted;
+  initialTaskState = JSON.stringify(taskEditorState());
   $('todo-dialog').showModal();
   updateTodoViewport();
-  $('todo-edit-items').querySelector('input[type=text]')?.focus();
+  const focus = $('todo-edit-items').querySelector('input[type=text]');
+  if (!note) { focus?.focus(); if (source && focus) focus.select(); }
+  else $('todo-close').focus({ preventScroll: true });
+  $('todo-dialog').querySelector('.todo-scroll').scrollTop = 0;
 }
 function updateTodoDateText() {
   const value = $('todo-reminder').value;
-  $('todo-date-text').textContent = value ? todoReminderText(new Date(value).getTime(), todoReminderRule, todoReminderLunar).replace(/ ◉$/, '') : '设置提醒';
+  $('todo-date-text').textContent = value ? todoReminderText(new Date(value).getTime(), todoReminderRule, todoReminderLunar) : t('设置提醒');
 }
 function localNotifications() {
   const capacitor = window.Capacitor;
@@ -831,16 +1310,28 @@ async function reconcileTodoNotifications() {
   const pending = (await plugin.getPending()).notifications || [];
   const previous = pending.filter(notification => notification.extra?.surgeTodoId);
   if (previous.length) await plugin.cancel({ notifications: previous.map(notification => ({ id: notification.id })) });
-  const upcoming = [...notes.values()].filter(note => !note.deleted && !note.purged && !note.archived && noteKind(note) === 'todo' && note.reminderAt && todoItems(note).some(item => !item.done))
-    .flatMap(note => reminderOccurrences(note.reminderAt, note.reminderRule || 'none', !!note.reminderLunar).map(when => ({ note, when })))
-    .sort((a, b) => a.when - b.when).slice(0, 500);
+  // Build notification text once per task. Only its title is shown on the
+  // lock screen, alongside time and progress. Keep source and step text private.
+  const upcoming = [...notes.values()].flatMap(note => {
+    if (!note.reminderAt || note.deleted || note.purged || note.archived || noteKind(note) !== 'todo') return [];
+    const items = todoItems(note);
+    const completed = items.filter(item => item.done).length;
+    if (completed === items.length) return [];
+    const label = todoIsChecklist(note, items)
+      ? t('待办清单提醒') + ' · ' + t('已完成') + ' ' + completed + '/' + items.length
+      : t('待办提醒');
+    return reminderOccurrences(note.reminderAt, note.reminderRule || 'none', !!note.reminderLunar)
+      .map(when => ({ note, when, label }));
+  }).sort((a, b) => a.when - b.when).slice(0, 500);
   const used = new Set();
-  const notifications = upcoming.map(({ note, when }) => {
+  const time = new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const notifications = upcoming.map(({ note, when, label }) => {
     let id = reminderNotificationId(note.id, when);
     while (used.has(id)) id = id === 2147483647 ? 1 : id + 1;
     used.add(id);
     return {
-      id, title: note.title || '待办提醒', body: todoIsChecklist(note) ? '待办清单提醒' : note.title,
+      id, title: note.title?.trim() || t('未命名待办'), body: label + ' · ' + time.format(when),
+      smallIcon: 'ic_surge_task', iconColor: '#30527E',
       schedule: { at: new Date(when), allowWhileIdle: true },
       autoCancel: true, extra: { surgeTodoId: note.id }
     };
@@ -881,40 +1372,120 @@ function renderReminderCalendar() {
 }
 function openReminderDialog() {
   const value = $('todo-reminder').value;
-  const selected = value ? new Date(value) : new Date(Date.now() + 10 * 60000);
+  const later = $('todo-day').value;
+  const selected = value ? new Date(value) : later && later > dayKey() ? new Date(later + 'T09:00:00') : new Date(Date.now() + 10 * 60000);
   selected.setSeconds(0, 0);
   reminderSelectedDate = new Date(selected.getFullYear(), selected.getMonth(), selected.getDate());
   reminderMonth = new Date(selected.getFullYear(), selected.getMonth(), 1);
   $('reminder-time').value = `${String(selected.getHours()).padStart(2, '0')}:${String(selected.getMinutes()).padStart(2, '0')}`;
   $('reminder-repeat').value = todoReminderRule;
   $('reminder-lunar').checked = todoReminderLunar;
+  $('web-reminder-hint').hidden = !!localNotifications();
   $('reminder-clear').hidden = !value;
   $('reminder-error').textContent = '';
   renderReminderCalendar();
   $('reminder-dialog').showModal();
 }
-async function purgeNote(id) {
-  if (!notes.get(id)?.deleted || notes.get(id)?.purged) return;
-  const body = notes.get(id).body;
-  const blobIds = [...body.matchAll(/surge-blob:([a-f0-9-]{36})/g)].map(match => match[1]).filter(blobId => ![...notes.values()].some(note => note.id !== id && !note.purged && note.body.includes(blobId)));
-  await changeNote(id, 'purged', true);
-  await pruneNote(db, id, blobIds);
-  notes.get(id).title = '';
-  notes.get(id).body = '';
-  render();
+// The tombstones, old operations and unshared attachments are changed in one
+// transaction. Never discard a file still used in another live or trashed note.
+function purgeSet(ids, survivors, prior) {
+  if (!ids.size) return;
+  const references = note => [...(note?.body || '').matchAll(/surge-blob:([a-f0-9-]{36})/g)].map(match => match[1]);
+  const blobs = new Set();
+  for (const id of ids) for (const blob of references(prior.get(id))) blobs.add(blob);
+  if (blobs.size) for (const note of survivors.values()) {
+    if (!note.purged && !ids.has(note.id)) for (const blob of references(note)) blobs.delete(blob);
+  }
+  return { ids, blobs };
 }
-function createForTab() { if (tab === 'todos') openTodoEditor(); else if (tab === 'memos') $('memo-input').focus(); else createNote(); }
+async function purgeNotes(ids) {
+  const selected = ids.map(id => notes.get(id)).filter(note => note?.deleted && !note.purged);
+  if (!selected.length) return;
+  const expected = new Map(selected.map(note => [note.id, note.stamps]));
+  const changes = selected.map(({ id }) => ({ id, fields: { purged: true } }));
+  await saveChanges(changes, { expected, purge: true });
+}
+function createForTab() {
+  if (tab === 'todos') openTodoEditor();
+  else if (tab === 'memos') {
+    $('memo-input').focus();
+    $('capture').scrollIntoView({ block: 'center' });
+  } else {
+    if (query) clearSearch();
+    createNote();
+  }
+}
+function setupEntries() {
+  initEntries({
+    failure: failureText,
+    async saveShared(body) {
+      const id = crypto.randomUUID();
+      const result = await saveFields(id, { kind: 'memo', body, updatedAt: Date.now() });
+      return result.get(id);
+    },
+    saved(note) { toast(t('已存为随笔'), '查看', () => openMemoEditor(note.id)); },
+    plan(note) { openTodoEditor(null, note); },
+    tooLong() { toast('分享内容过长，请分段分享'); },
+    openRecord(id) {
+      const note = notes.get(id);
+      if (!note || id === draftId || isFolderRecord(note) || note.deleted || note.purged || note.archived) {
+        toast(t('本机没有这条记录，或已移除、归档'));
+        return;
+      }
+      openEditor(id);
+    },
+    notification(id) {
+      const note = notes.get(id);
+      if (!note || noteKind(note) !== 'todo' || note.archived || note.deleted || note.purged) {
+        toast('这条待办已移除或已归档');
+        return;
+      }
+      openTodoEditor(id);
+    },
+    navigate(action) {
+      query = $('search').value = '';
+      if (action === 'today') {
+        planFilter = 'today';
+        setTab('todos');
+      } else {
+        memoFilter = action === 'inbox' ? 'inbox' : 'all';
+        setTab('memos');
+        if (action === 'capture') createForTab();
+      }
+    }
+  });
+}
+function updateNoteLinks() {
+  const source = availableSource(current);
+  $('note-to-task').hidden = !source || !current || (!source.title.trim() && !source.body.trim());
+  renderLinks($('note-links'), source ? links.get(current) : null, openTodoEditor);
+}
+$('note-to-task').onpointerdown = event => {
+  if (document.getSelection()?.toString()) event.preventDefault();
+};
+$('note-to-task').onclick = async () => {
+  const selected = document.getSelection();
+  const body = $('note-body');
+  const snippet = selected && body.contains(selected.anchorNode) && body.contains(selected.focusNode) ? selected.toString().trim() : '';
+  if (!await editorReady(current)) return;
+  const source = availableSource(current);
+  if (source) openTodoEditor(null, source, snippet);
+};
 function openEditor(id, sourceCard = null) {
-  current = id;
   const note = notes.get(id);
   if (!note) return;
   if (noteKind(note) === 'todo') { openTodoEditor(id); return; }
-  if (noteKind(note) === 'mindmap') { openMindmapEditor(null, null, id, true); return; }
   if (noteKind(note) === 'memo') { openMemoEditor(id); return; }
+  current = id;
+  if (noteKind(note) === 'mindmap') { openMindmapEditor(null, null, id, true); return; }
+  editorBaseline = note;
+  editorConflict = false;
+  $('retry-save').hidden = true;
+  updateNoteLinks();
   closeCategoryPanel();
   $('editor').hidden = false;
-  $('editor').dataset.background = note.background || 'paper';
-  $('background-strip').hidden = true;
+  $('editor').dataset.background = backgroundColor(note);
+  showEditorMenu();
   $('attachment-actions').hidden = true;
   $('format-toolbar').hidden = true;
   $('editor-toolbar').hidden = false;
@@ -926,15 +1497,14 @@ function openEditor(id, sourceCard = null) {
   bodyRange = null;
   resetEditorHistory();
   $('edit-date').textContent = editDate(note.updatedAt, $('note-body').textContent.length);
-  $('pin-note').textContent = note.pinned ? '取消置顶' : '置顶';
+  $('pin-note').replaceChildren(icon('pin'), t(note.pinned ? '取消置顶' : '置顶'));
   $('pin-note').hidden = !!note.archived;
   $('move-note').hidden = !!note.archived;
-  $('archive-note').textContent = note.archived ? '取消归档' : '归档';
+  $('archive-note').replaceChildren(icon('archive'), t(note.archived ? '取消归档' : '归档'));
   $('archive-note').hidden = note.deleted;
   $('delete-note').hidden = note.deleted;
   $('restore-note').hidden = !note.deleted;
-  $('more-menu').hidden = true;
-  updateFolderSelect(allFolders());
+  updateFolderSelect();
   updateEditorViewport();
   if (sourceCard && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     const card = sourceCard.getBoundingClientRect();
@@ -971,9 +1541,25 @@ function transitionEditor(card, box, closing) {
   editorTransition.push(shell);
   return shell;
 }
-function closeEditor() {
+// Blur commits the active caption. Attachment writes may then queue a
+// Markdown save, so drain those writes before checking editor state.
+async function editorReady(id) {
+  if (!id || id !== current) return false;
+  $('note-body').querySelector('.attachment-caption-input')?.blur();
+  await Promise.allSettled([...attachmentSaves]);
+  await attachmentWriteQueue;
+  await writeQueue;
+  if (id !== current || editorClosing) return false;
+  const caption = $('note-body').querySelector('.attachment-caption-input');
+  if (caption) { caption.focus(); return false; }
+  if (retryEdits.has(id)) { showEditorMenu(); $('retry-save').focus(); return false; }
+  return true;
+}
+async function closeEditor() {
   if (editorClosing) return;
   const id = current;
+  if (!await editorReady(id)) return;
+  showEditorMenu();
   discardDraft();
   current = null;
   render();
@@ -999,7 +1585,10 @@ function visibleViewport() {
   const layoutHeight = window.innerHeight;
   const visible = Math.min(viewport?.height || layoutHeight, nativeVisibleHeight);
   const offsetTop = viewport?.offsetTop || 0;
-  return { layoutHeight, offsetTop, visible, inset: Math.max(0, layoutHeight - visible - offsetTop) };
+  // Android reports physical pixels divided by density. The result can be
+  // just under innerHeight with the keyboard fully closed (e.g. 914.29 vs 915).
+  const difference = layoutHeight - visible - offsetTop;
+  return { layoutHeight, offsetTop, visible, inset: difference > 2 ? difference : 0 };
 }
 // The editor stays as tall as the layout viewport and reserves the keyboard
 // area with padding. Shrinking the full-screen editor instead would expose the
@@ -1013,20 +1602,49 @@ function applyKeyboardViewport(element, { layoutHeight, offsetTop, inset }) {
 function updateEditorViewport() {
   applyKeyboardViewport($('editor'), visibleViewport());
 }
-function updateTodoViewport() {
-  if (!$('todo-dialog').open) return;
-  const { visible, inset } = visibleViewport();
-  $('todo-dialog').style.bottom = inset + 'px';
-  $('todo-dialog').style.maxHeight = Math.min(visible, 760) + 'px';
+// Reflow of a panel after Android opens the IME happens after the
+// browser's own focus scroll. Move the panel only, preserving page position.
+function revealPanelInput() {
+  const input = document.activeElement;
+  if (!input?.matches('input:not([type=checkbox]), textarea')) return;
+  const panel = input.closest('.settings-content,.todo-scroll,.review-body');
+  if (!panel || !document.documentElement.classList.contains('ime-visible')) return;
+  const view = panel.getBoundingClientRect(), field = input.getBoundingClientRect();
+  const next = input.id === 'sync-passphrase' ? $('enable-sync').getBoundingClientRect() : null;
+  const bottom = next?.height && next.bottom - field.top + 24 < view.height ? next.bottom : field.bottom;
+  if (bottom + 12 > view.bottom) panel.scrollTop += bottom + 12 - view.bottom;
+  else if (field.top < view.top + 10) panel.scrollTop -= view.top + 10 - field.top;
 }
-window.surgeSetVisibleHeight = height => {
+document.addEventListener('focusin', () => {
+  if (document.documentElement.classList.contains('ime-visible')) requestAnimationFrame(revealPanelInput);
+});
+function updateTodoViewport() {
+  const { visible, inset, offsetTop } = visibleViewport();
+  const root = document.documentElement;
+  root.classList.toggle('ime-visible', inset > 0);
+  root.classList.toggle('ime-compact', inset > 0 && visible < 260);
+  root.style.setProperty('--visible-height', visible + 'px');
+  root.style.setProperty('--viewport-offset', offsetTop + 'px');
+  root.style.setProperty('--viewport-bottom', inset + 'px');
+  if (inset && document.activeElement?.closest('.settings-content,.todo-scroll,.review-body')) requestAnimationFrame(revealPanelInput);
+  if (!$('todo-dialog').open) return;
+  $('todo-dialog').style.bottom = inset + 'px';
+  const safe = edge => parseFloat(getComputedStyle(root).getPropertyValue('--safe-' + edge)) || 0;
+  const margin = root.classList.contains('native-app') ? safe('top') + (inset ? 0 : safe('bottom')) + 12 : 20;
+  $('todo-dialog').style.maxHeight = Math.min(Math.max(0, visible - margin), 760) + 'px';
+}
+window.surgeSetVisibleHeight = (height, top, bottom, left, right) => {
+  const root = document.documentElement;
+  for (const [edge, value] of Object.entries({ top, bottom, left, right })) {
+    if (Number.isFinite(value) && value >= 0) root.style.setProperty('--safe-' + edge, value + 'px');
+  }
   nativeVisibleHeight = Number.isFinite(height) && height > 0 ? height : Infinity;
   updateEditorViewport();
   updateMindmapViewport();
   updateTodoViewport();
 };
 async function sync(forReset=false) {
-  if(resetting && forReset!==true) return;
+  if(connecting || (resetting && forReset!==true)) return;
   if (!server || !token || !key) return;
   if (syncing) { syncQueued = true; return; }
   syncing = true;
@@ -1034,41 +1652,50 @@ async function sync(forReset=false) {
   status('正在同步…');
   try {
     await writeQueue;
-    if((await getMeta(db,'salt'))!==sessionSalt) {
+    if ((await getMeta(db,'salt')) !== sessionSalt || (await getMeta(db,'generation')) !== generation) {
       status('同步口令已变更，请重新打开应用','error');
       return false;
     }
     const pendingBlobs = (await allBlobs(db)).filter(blob => blob.localPending);
     for (const blob of pendingBlobs) {
       await uploadBlob(server, token, blob, sessionSalt);
-      await putBlobs(db, [{ ...blob, localPending: false }]);
+      await putBlobs(db, [{ ...blob, localPending: false }], vaultGuard());
     }
     const all = await allOps(db);
-    const pending = all.filter(op => op.localPending);
+    const { pending, blocked } = planUploads(all);
+    syncWarning(blocked);
     const result = await exchange(server, token, cursor, pending.map(cleanOp), sessionSalt);
-    await writeQueue;
-    const latest = await allOps(db);
-    const known = new Set(latest.map(op => op.id));
-    const fresh = result.ops.filter(op => !known.has(op.id));
-    const nextState = fresh.length ? await materialize([...latest, ...fresh], key) : null;
-    const purgedIds = new Set(nextState ? [...nextState.notes.values()].filter(note => note.purged).map(note => note.id) : []);
-    const oldBodies = new Map([...notes.values()].filter(note => purgedIds.has(note.id)).map(note => [note.id, note.body]));
-    if (pending.length) await putOps(db, pending.map(op => ({ ...op, localPending: false })));
-    if (fresh.length) await putOps(db, fresh.filter(op => !purgedIds.has(op.noteId) || op.field === 'purged'));
-    for (const id of purgedIds) {
-      const blobIds = [...(oldBodies.get(id) || '').matchAll(/surge-blob:([a-f0-9-]{36})/g)].map(match => match[1]).filter(blobId => ![...notes.values()].some(note => note.id !== id && !note.purged && note.body.includes(blobId)));
-      await pruneNote(db, id, blobIds);
-    }
-    cursor = result.cursor;
-    await putMeta(db, 'cursor', cursor);
-    if (nextState) {
-      notes = nextState.notes;
-      clock = Math.max(clock, nextState.maxClock);
-      render();
-      queueReminderSync();
-      if (current && !$('editor').contains(document.activeElement)) openEditor(current);
-    }
-    status('已同步', 'online');
+    // Serialize only the local merge. Edits can continue during network I/O.
+    await enqueueWrite(async () => {
+      const snapshot = await readVault(db);
+      if (!sameVault(snapshot)) throw staleWrite();
+      const latest = snapshot.ops;
+      const known = new Set(latest.map(op => op.id));
+      const fresh = result.ops.filter(op => !known.has(op.id));
+      const nextState = fresh.length || snapshot.clock !== revision ? await materialize([...latest, ...fresh], key) : null;
+      const nextClock = fresh.length ? Math.max((snapshot.clock || 0) + 1, nextState.maxClock) : snapshot.clock;
+      const purgedIds = new Set(nextState ? [...nextState.notes.values()].filter(note => note.purged).map(note => note.id) : []);
+      const confirmed = pending.filter(op => known.has(op.id)).map(op => ({ ...op, localPending: false }));
+      await commitOps(db, [...confirmed, ...fresh.filter(op => !purgedIds.has(op.noteId) || op.field === 'purged')], {
+        ...vaultGuard(), purge: purgeSet(purgedIds, nextState?.notes, notes),
+        expectedMeta: { clock: snapshot.clock, cursor: snapshot.cursor },
+        meta: { cursor: result.cursor, ...(fresh.length && { clock: nextClock }) }
+      });
+      revision = nextClock;
+      cursor = result.cursor;
+      if (nextState) {
+        for (const id of purgedIds) {
+          const stamp = nextState.notes.get(id).stamps.purged;
+          nextState.notes.set(id, { ...emptyNote(id), purged: true, stamps: { purged: stamp } });
+        }
+        if (draftId && notes.has(draftId)) nextState.notes.set(draftId, notes.get(draftId));
+        notes = nextState.notes;
+        clock = Math.max(clock, nextState.maxClock, revision || 0);
+        render();
+        queueReminderSync();
+        if (current && !retryEdits.has(current) && !$('editor').hidden && !$('editor').contains(document.activeElement) && !document.querySelector('dialog[open]')) openEditor(current);
+      }
+    });
     completed = true;
   } catch (error) {
     if (error.name === 'OperationError' || error.code==='VAULT_CHANGED') {
@@ -1084,7 +1711,6 @@ async function sync(forReset=false) {
     }
     console.warn(error);
   } finally {
-    syncing = false;
     // Edits and attachments created while this sync was running were never in
     // its upload batch. Keep going so an image is not shown as synced while it
     // still only exists on this device.
@@ -1092,81 +1718,135 @@ async function sync(forReset=false) {
     if (completed) {
       try {
         const [opsLeft, blobsLeft] = await Promise.all([allOps(db), allBlobs(db)]);
-        pending = opsLeft.some(op => op.localPending) || blobsLeft.some(blob => blob.localPending);
-      } catch (error) { console.warn(error); }
+        const queue = planUploads(opsLeft);
+        pending = queue.pending.length > 0 || blobsLeft.some(blob => blob.localPending);
+        syncWarning(queue.blocked);
+        if (!server) status('仅本机');
+        else if (queue.blocked.size) status('部分仅在本机', 'error');
+        else if (pending) status('等待同步');
+        else {
+          status('已同步', 'online');
+          if (queue.retained.length) $('sync-details-status').textContent = t('已同步，过长的旧版本仅保存在本机。');
+        }
+      } catch (error) {
+        completed = false;
+        status('同步失败', 'error');
+        console.warn(error);
+      }
     }
+    syncing = false;
     if (completed && (pending || syncQueued)) scheduleSync();
     syncQueued = false;
   }
   return completed;
 }
-async function activateVault(candidateKey, ops) {
-  const [state, folders, storedClock, storedActor, storedCursor] = await Promise.all([
-    materialize(ops, candidateKey), getMeta(db, 'folders'), getMeta(db, 'clock'),
-    getMeta(db, 'actor'), getMeta(db, 'cursor')
-  ]);
-  key = candidateKey;
-  sessionSalt=await getMeta(db,'salt');
+async function readLocal(value, name, validate) {
+  if (!value) return;
+  try {
+    const decoded = await decryptValue(key, value);
+    if (validate(decoded)) return decoded;
+  } catch { /* Leave the unreadable ciphertext untouched. */ }
+  localIssues.add(name);
+}
+async function activateVault(snapshot) {
+  const { ops, deviceKey, folders } = snapshot;
+  const state = await materialize(ops, deviceKey);
+  key = deviceKey;
+  generation = snapshot.generation;
+  sessionSalt = snapshot.salt;
   notes = state.notes;
-  folderCatalog = folders ? await decryptValue(key, folders) : [];
-  clock = Math.max(state.maxClock, storedClock || 0);
-  actor = storedActor;
-  if (!actor) { actor = crypto.randomUUID(); await putMeta(db, 'actor', actor); }
-  cursor = storedCursor || 0;
-  if (folderCatalog.length) {
-    const previous = folderCatalog;
-    folderCatalog = [];
-    await persistFolders();
-    for (const name of previous) {
-      if (![...notes.values()].some(note => !note.deleted && isFolderRecord(note) && note.title === name)) await createFolderRecord(name);
+  revision = snapshot.clock;
+  clock = Math.max(state.maxClock, revision || 0);
+  actor = snapshot.actor;
+  if (!actor) {
+    actor = crypto.randomUUID();
+    try {
+      await commitOps(db, [], { ...vaultGuard(), expectedMeta:{ actor:undefined }, meta:{ actor } });
+    } catch (error) {
+      if (error.code === 'STALE') return activateVault(await readVault(db));
+      throw error;
+    }
+  }
+  cursor = snapshot.cursor || 0;
+  localIssues.clear();
+  if (folders) {
+    // Retire the early local catalog in the same transaction as the new
+    // category records. Preserve both the empty names and the old ciphertext
+    // on failure so reopening under the same key can retry.
+    const previous = await readLocal(folders, 'folders', names => Array.isArray(names) && names.every(name => typeof name === 'string'));
+    if (previous?.length) {
+      const changes = [...new Set(previous)].filter(name => name && !categoryRecords(name).length).map(name => newFolder(name));
+      try { await saveGroup(changes, { expectedMeta: { folders }, meta: { folders: null } }); }
+      catch (error) {
+        if (error.code === 'STALE') return activateVault(await readVault(db));
+        localIssues.add('folders');
+      }
     }
   }
   server = syncConfigured() ? localStorage.getItem('surge-server') : null;
   token = syncConfigured() ? localStorage.getItem('surge-token') : null;
+  memoDraft = snapshot.memoDraft;
+  const draft = await readLocal(memoDraft, 'memoDraft', text => typeof text === 'string');
+  draftConflict = localIssues.has('memoDraft');
+  $('memo-input').value = draft || '';
+  undoCipher = snapshot.aiUndo;
+  aiUndo = await readLocal(undoCipher, 'aiUndo', value => Array.isArray(value?.entries) &&
+    value.entries.every(entry => typeof entry?.id === 'string' && !!entry.stamps));
+  $('local-warning').hidden = !localIssues.size;
   $('setup').hidden = true;
   $('app').hidden = false;
+  updateTodoViewport();
   render();
+  fitCapture();
+  if (draft) $('draft-status').textContent = '草稿已保存在本机';
   if (localNotifications() && [...notes.values()].some(note => !note.deleted && !note.purged && !note.archived && noteKind(note) === 'todo' && note.reminderAt && todoItems(note).some(item => !item.done))) {
     ensureNotificationPermission().then(allowed => { if (allowed) queueReminderSync(); });
   } else queueReminderSync();
   if (server && token) sync(); else status('仅本机');
+  setupEntries();
 }
 async function bootstrap() {
   db = await openDb();
   setGlass(localStorage.getItem('surge-glass-default-v2') === '1' ? localStorage.getItem('surge-glass') !== '0' : true);
   localStorage.setItem('surge-glass-default-v2', '1');
-  const [ops, deviceKey] = await Promise.all([allOps(db), getMeta(db, 'deviceKey')]);
-  let storedKey = deviceKey;
-  if (!storedKey) {
-    if (ops.length || ((await getMeta(db, 'salt')) && syncConfigured())) { showLegacy(); return; }
-    storedKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-    await putMeta(db, 'deviceKey', storedKey);
+  const snapshot = await readVault(db);
+  if (!snapshot.deviceKey) {
+    if (snapshot.ops.length || snapshot.memoDraft || snapshot.aiUndo || snapshot.folders || (snapshot.salt && syncConfigured())) { showLegacy(); return; }
+    const deviceKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    try {
+      await commitOps(db, [], { expectedMeta: { deviceKey: undefined }, meta: { deviceKey } });
+    } catch (error) {
+      if (error.code !== 'STALE') throw error;
+    }
+    return activateVault(await readVault(db));
   }
-  await activateVault(storedKey, ops);
+  await activateVault(snapshot);
 }
 async function migrateLegacy() {
   $('setup-error').textContent = '';
   try {
     const passphrase = $('passphrase').value;
     if (!passphrase) throw new Error('请输入旧口令');
-    const salt = await getMeta(db, 'salt');
+    const { salt, check, ops, generation } = await readVault(db);
     if (!salt) throw new Error('旧笔记缺少解密盐值');
     const candidateKey = await deriveKey(passphrase, salt);
-    const check = await getMeta(db, 'check');
     if (check && await decryptValue(candidateKey, check) !== vaultMarker) throw new Error('旧口令错误');
-    const ops = await allOps(db);
     await materialize(ops, candidateKey);
-    await putMeta(db, 'deviceKey', candidateKey);
+    await commitOps(db, [], { salt, generation, expectedMeta: { deviceKey:undefined }, meta: { deviceKey:candidateKey } });
     $('passphrase').value = '';
-    await activateVault(candidateKey, ops);
+    await activateVault(await readVault(db));
   } catch (error) {
     $('setup-error').textContent = error.name === 'OperationError' ? '旧口令错误' : error.message;
   }
 }
 async function connectSync() {
+  if (connecting || resetting) return;
+  connecting = true;
+  $('enable-sync').disabled = true;
   $('settings-error').textContent = '';
   try {
     if (syncing) throw new Error('请等待当前同步完成');
+    if (localIssues.size) throw new Error('本机附加数据无法读取，请保留数据并检查备份。');
     const candidateServer = $('server').value.trim().replace(/\/$/, '');
     const candidateToken = $('token').value.trim();
     const passphrase = $('sync-passphrase').value;
@@ -1176,13 +1856,22 @@ async function connectSync() {
     const remoteKey = await deriveKey(passphrase, info.salt);
     const remote = await exchange(candidateServer, candidateToken, 0, [], info.salt);
     await materialize(remote.ops, remoteKey);
-    const migrated = await reencryptOps(await allOps(db), key, remoteKey);
-    const migratedBlobs = [];
-    for (const blob of await allBlobs(db)) migratedBlobs.push({ ...blob, ciphertext: await encryptValue(remoteKey, await decryptValue(key, blob.ciphertext)), localPending: true });
-    await replaceVault(db, migrated, { deviceKey: remoteKey, salt: info.salt, cursor: 0, folders: await encryptValue(remoteKey, folderCatalog) }, migratedBlobs);
-    key = remoteKey;
-    sessionSalt=info.salt;
-    cursor = 0;
+    await enqueueWrite(async () => {
+      const ops = await allOps(db), blobs = await allBlobs(db);
+      const migrated = await reencryptOps(ops, key, remoteKey);
+      const migratedBlobs = [];
+      for (const blob of blobs) migratedBlobs.push({ ...blob, ciphertext: await encryptValue(remoteKey, await decryptValue(key, blob.ciphertext)), localPending: true });
+      const { before, after } = await reencryptLocalState(db, key, remoteKey);
+      const nextGeneration = crypto.randomUUID();
+      await replaceVault(db, migrated, { deviceKey: remoteKey, salt: info.salt, cursor: 0, generation: nextGeneration, ...after }, migratedBlobs,
+        { ops: ops.length, blobs: blobs.length, salt: sessionSalt, meta: { ...before, generation } });
+      generation = nextGeneration;
+      key = remoteKey;
+      if (memoDraft === before.memoDraft) memoDraft = after.memoDraft;
+      if (undoCipher === before.aiUndo) undoCipher = after.aiUndo;
+      sessionSalt = info.salt;
+      cursor = 0;
+    });
     server = candidateServer;
     token = candidateToken;
     localStorage.setItem('surge-server', server);
@@ -1191,13 +1880,18 @@ async function connectSync() {
     $('sync-passphrase').value = '';
     $('settings-sync-state').textContent = '已开启';
     $('disable-sync').hidden = $('reset-sync').hidden = false;
+    connecting = false;
     await sync();
   } catch (error) {
     $('settings-error').textContent = error.name === 'OperationError' ? '同步口令不匹配' : error.message;
+  } finally {
+    connecting = false;
+    $('enable-sync').disabled = false;
   }
 }
 function disableSync() {
   server = null;
+  syncWarning();
   token = null;
   clearTimeout(syncTimer);
   localStorage.setItem('surge-sync-enabled', '0');
@@ -1207,7 +1901,7 @@ function disableSync() {
 }
 async function submitReset(event) {
   event.preventDefault();
-  if(resetting) return;
+  if(resetting || connecting) return;
   const dialog=$('reset-dialog'), message=$('reset-message');
   const phrase=$('reset-new').value;
   if(phrase.length<8 || !phrase.trim()) { message.textContent='请设置至少 8 个字符的新口令'; return; }
@@ -1219,13 +1913,20 @@ async function submitReset(event) {
   controls.forEach(el=>el.disabled=true);
   const progress=text=>{message.textContent=text;};
   try {
+    if (localIssues.size) throw new Error('本机附加数据无法读取，请保留数据并检查备份。');
     progress('正在同步并检查本机数据…');
     if(!await sync(true)) throw new Error('同步未完成，请检查网络和同步设置后重试');
     await writeQueue;
     const ops=await allOps(db), blobs=await allBlobs(db);
-    const result=await resetPassphrase({server,token,key,salt:sessionSalt,cursor,ops,blobs,folders:folderCatalog,passphrase:phrase,progress});
+    const result=await resetPassphrase({server,token,key,salt:sessionSalt,cursor,ops,blobs,folders:[],passphrase:phrase,progress});
     try {
-      await replaceVault(db,result.ops,result.meta,result.blobs,{ops:ops.length,blobs:blobs.length,salt:sessionSalt});
+      const {before,after} = await reencryptLocalState(db,key,result.meta.deviceKey);
+      const nextGeneration = crypto.randomUUID();
+      await replaceVault(db,result.ops,{...result.meta,...after,generation:nextGeneration},result.blobs,
+        {ops:ops.length,blobs:blobs.length,salt:sessionSalt,meta:{ ...before, generation }});
+      generation = nextGeneration;
+      if (memoDraft === before.memoDraft) memoDraft = after.memoDraft;
+      if (undoCipher === before.aiUndo) undoCipher = after.aiUndo;
     } catch {
       disableSync();
       throw new Error('服务器口令已更新，本机未切换。请保留本机数据，在同步设置中使用新口令重新连接。');
@@ -1244,12 +1945,16 @@ async function submitReset(event) {
     controls.forEach(el=>el.disabled=false);
   }
 }
-function toast(message) {
+function toast(message, label, action) {
   const element = $('toast');
-  element.textContent = message;
+  element.replaceChildren(el('span', '', message));
+  if (action) element.append(button(t(label), async () => {
+    element.hidden = true;
+    try { await action(); } catch (error) { toast(failureText(error)); }
+  }));
   element.hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { element.hidden = true; }, 2800);
+  toast.timer = setTimeout(() => { element.hidden = true; }, action ? 6500 : 2800);
 }
 function editorRange() {
   const body = $('note-body');
@@ -1691,8 +2396,7 @@ function insertBlock(node) {
   try {
     if (item) {
       splitListForInsert(item.parentElement, item, range, node);
-      saveEditorBody();
-      return;
+      return saveEditorBody();
     }
     const block = topLevelElement(range.startContainer, range.startOffset, false);
     if (block && /^(?:P|DIV)$/.test(block.tagName) && !block.textContent.trim()) block.replaceWith(node);
@@ -1716,7 +2420,7 @@ function insertBlock(node) {
       caret.collapse(target.tagName !== 'LI');
       focusRange(caret);
     }
-    saveEditorBody();
+    return saveEditorBody();
   } finally { endHistoryMutation(); }
 }
 function insertTask() {
@@ -2257,10 +2961,11 @@ function applyFormat(kind) {
   }
 }
 async function payloadFor(id) {
+  const guard = vaultGuard();
   let blob = await getBlob(db, id);
   if (!blob && server && token) {
     blob = { id, ciphertext: await downloadBlob(server, token, id, sessionSalt), localPending: false };
-    await putBlobs(db, [blob]);
+    await putBlobs(db, [blob], guard);
   }
   if (!blob) throw new Error('附件暂不可用');
   return decryptValue(key, blob.ciphertext);
@@ -2363,7 +3068,8 @@ function replaceAttachmentPayload(card, payload) {
   const run = attachmentWriteQueue.catch(() => {}).then(async () => {
     if (!card?.isConnected || !current) return;
     const id = crypto.randomUUID();
-    await putBlobs(db, [{ id, ciphertext: await encryptValue(key, payload), localPending: true }]);
+    const guard = vaultGuard();
+    await putBlobs(db, [{ id, ciphertext: await encryptValue(key, payload), localPending: true }], guard);
     if (!card.isConnected || !current) return;
     const name = (payload.name || '图片').replace(/[\]\n]/g, '_');
     beginHistoryMutation();
@@ -2387,11 +3093,12 @@ function replaceAttachmentPayload(card, payload) {
 async function storePayload(payload, noteId = current) {
   if (!noteId) return;
   const id = crypto.randomUUID();
-  await putBlobs(db, [{ id, ciphertext: await encryptValue(key, payload), localPending: true }]);
+  const guard = vaultGuard();
+  await putBlobs(db, [{ id, ciphertext: await encryptValue(key, payload), localPending: true }], guard);
   const name = (payload.name || '附件').replace(/[\]\n]/g, '_');
   const image = ['image', 'camera', 'drawing', 'mindmap'].includes(payload.kind);
   const marker = `${image ? '!' : ''}[${name}](surge-blob:${id})`;
-  if (current === noteId) insertBlock(attachmentNode(marker));
+  if (current === noteId) await insertBlock(attachmentNode(marker));
   else {
     const stored = notes.get(noteId)?.body || '';
     await changeNote(noteId, 'body', stored + (stored && !stored.endsWith('\n') ? '\n' : '') + marker);
@@ -2410,7 +3117,13 @@ async function readFileBytes(file) {
   }
   throw lastError;
 }
-async function storeFile(file, kind) {
+function storeFile(file, kind) {
+  const save = insertFile(file, kind);
+  attachmentSaves.add(save);
+  save.finally(() => attachmentSaves.delete(save));
+  return save;
+}
+async function insertFile(file, kind) {
   if (!file) return;
   if (file.size > 5 * 1024 * 1024) { toast('单个文件不超过 5 MB'); return; }
   const noteId = current;
@@ -2440,8 +3153,6 @@ function outlineFromMindNote(note) {
   return items;
 }
 const mindNoteBody = items => items.slice(1).filter(item => item.text.trim()).map(item => `${'  '.repeat(Math.max(0, item.depth - 1))}- ${item.text.trim()}`).join('\n');
-const mapViewIcon = '<svg viewBox="0 0 24 24"><circle cx="4" cy="12" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M6 12h7V5h4m-4 7v7h4"/></svg>';
-const outlineViewIcon = '<svg viewBox="0 0 24 24"><path d="M5 5h15M5 12h15M5 19h15"/><circle cx="2" cy="5" r=".5"/><circle cx="2" cy="12" r=".5"/><circle cx="2" cy="19" r=".5"/></svg>';
 function updateMindmapViewport() {
   const dialog = $('mindmap-dialog');
   if (!dialog.open) return;
@@ -2456,7 +3167,8 @@ function updateMindmapOutlineButtons() {
   const root = mindmapActive === 0;
   $('mindmap-add-sibling').disabled = root;
   $('mindmap-outdent').disabled = root || mindmapItems[mindmapActive]?.depth <= 1;
-  $('mindmap-indent').disabled = root;
+  $('mindmap-add-child').disabled = mindmapItems[mindmapActive]?.depth >= 4;
+  $('mindmap-indent').disabled = root || mindmapItems[mindmapActive]?.depth >= 4;
 }
 function renderMindmapItems(focusIndex = -1) {
   $('mindmap-items').replaceChildren(...mindmapItems.map((item, index) => {
@@ -2492,6 +3204,7 @@ function mindmapSubtreeEnd(index) {
 function addMindmapItem(after = mindmapActive, child = false) {
   if (!mindmapItems[after]) after = 0;
   if (after === 0) child = true;
+  if (child && mindmapItems[after].depth >= 4) return;
   const index = child ? after + 1 : mindmapSubtreeEnd(after);
   const depth = child ? Math.min(4, mindmapItems[after].depth + 1) : mindmapItems[after].depth;
   mindmapItems.splice(index, 0, { depth, text: '' });
@@ -2516,38 +3229,52 @@ function deleteMindmapItem(index) {
   if (mindmapMode === 'map') renderMindmapGraph();
   else renderMindmapItems(mindmapActive);
 }
+function revealMapNode(target, center = false) {
+  const view = $('mindmap-map-view');
+  const rect = target.getBoundingClientRect(), bounds = view.getBoundingClientRect();
+  if (center) {
+    view.scrollLeft += rect.left - bounds.left + (rect.width - view.clientWidth) / 2;
+    view.scrollTop += rect.top - bounds.top + (rect.height - view.clientHeight) / 2;
+    return;
+  }
+  const margin = 12;
+  if (rect.left < bounds.left + margin) view.scrollLeft += rect.left - bounds.left - margin;
+  else if (rect.right > bounds.left + view.clientWidth - margin) view.scrollLeft += rect.right - bounds.left - view.clientWidth + margin;
+  if (rect.top < bounds.top + margin) view.scrollTop += rect.top - bounds.top - margin;
+  else if (rect.bottom > bounds.top + view.clientHeight - margin) view.scrollTop += rect.bottom - bounds.top - view.clientHeight + margin;
+}
+
+function selectMapNode(index, center = false) {
+  const container = $('mindmap-map-nodes');
+  const target = container.querySelector('[data-index="' + index + '"]');
+  if (!target) return;
+  mindmapActive = index;
+  const old = container.querySelector('.active');
+  if (old) { old.classList.remove('active'); old.setAttribute('aria-pressed','false'); }
+  target.classList.add('active');
+  target.setAttribute('aria-pressed','true');
+  $('mindmap-map-child').disabled = mindmapItems[index].depth >= 4;
+  $('mindmap-map-sibling').disabled = index === 0;
+  $('mindmap-delete-node').disabled = index === 0;
+  revealMapNode(target, center);
+}
+
+function updateMapLabel(button, index) {
+  const label = mindmapItems[index].text || t(index ? '新主题' : '中心主题');
+  button.replaceChildren(userText(label));
+  button.title = label;
+  button.setAttribute('aria-label', t((index ? '主题：' : '中心主题：') + label));
+}
+
 function renderMindmapGraph(center = false) {
   const view = $('mindmap-map-view');
-  const nodes = mindmapItems.map((item, index) => {
-    const depth = index ? Math.max(1, item.depth) : 0;
-    let parent = -1;
-    for (let i = index - 1; i >= 0; i--) if (mindmapItems[i].depth < depth) { parent = i; break; }
-    return { index, depth, parent, text: item.text || (index ? '新主题' : '中心主题'), branch: 0, side: 0, x: 0, y: 0 };
-  });
-  let branches = 0;
-  for (const node of nodes.slice(1)) {
-    node.branch = node.parent === 0 ? branches++ : nodes[node.parent]?.branch || 0;
-    node.side = node.branch % 2 === 0 ? -1 : 1;
-  }
-  const left = nodes.filter(node => node.side === -1);
-  const right = nodes.filter(node => node.side === 1);
-  const depth = Math.max(1, ...nodes.map(node => node.depth));
-  const compact = view.clientWidth < 600;
-  const nodeWidth = compact ? 98 : 144;
-  const step = compact ? 126 : 180;
-  const width = Math.max(view.clientWidth + (compact ? 60 : 280), nodeWidth + depth * step * 2 + 60);
-  const height = Math.max(view.clientHeight + 140, 240 + Math.max(left.length, right.length) * 72);
-  const rootX = width / 2 - nodeWidth / 2;
-  const rootY = height / 2 - 24;
-  nodes[0].x = rootX; nodes[0].y = rootY;
-  for (const sideNodes of [left, right]) sideNodes.forEach((node, position) => {
-    node.x = rootX + node.side * node.depth * step;
-    node.y = rootY + (position - (sideNodes.length - 1) / 2) * 72;
-  });
+  if (!$('mindmap-dialog').open || view.hidden) return;
+  const {width, height, nodeWidth, nodeHeight, nodes} = mindmapLayout(mindmapItems, view.clientWidth, view.clientHeight);
   const scene = $('mindmap-map-scene');
   scene.style.width = width + 'px';
   scene.style.height = height + 'px';
   scene.style.setProperty('--map-node-width', nodeWidth + 'px');
+  scene.style.setProperty('--map-node-height', nodeHeight + 'px');
   const lines = $('mindmap-map-lines');
   lines.setAttribute('viewBox', `0 0 ${width} ${height}`);
   lines.setAttribute('width', width);
@@ -2558,52 +3285,35 @@ function renderMindmapGraph(center = false) {
     const fromX = node.side < 0 ? parent.x : parent.x + nodeWidth;
     const toX = node.side < 0 ? node.x + nodeWidth : node.x;
     const middle = (fromX + toX) / 2;
-    path.setAttribute('d', `M${fromX} ${parent.y + 24} H${middle} V${node.y + 24} H${toX}`);
+    const fromY = parent.y + nodeHeight / 2, toY = node.y + nodeHeight / 2;
+    path.setAttribute('d', `M${fromX} ${fromY} C${middle} ${fromY} ${middle} ${toY} ${toX} ${toY}`);
     return path;
   }));
   $('mindmap-map-nodes').replaceChildren(...nodes.map(node => {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = 'mindmap-map-node' + (node.index === 0 ? ' root' : '') + (node.index === mindmapActive ? ' active' : '');
+    button.className = 'mindmap-map-node' + (node.index === 0 ? ' root' : '');
     button.style.left = node.x + 'px';
     button.style.top = node.y + 'px';
     button.dataset.index = node.index;
-    button.textContent = node.text;
-    button.setAttribute('aria-label', `${node.index ? '主题' : '中心主题'}：${node.text}`);
-    button.onclick = () => { mindmapActive = node.index; renderMindmapGraph(); };
-    button.ondblclick = () => { mindmapActive = node.index; renderMindmapGraph(); editMindmapGraphNode(); };
+    button.setAttribute('aria-pressed', 'false');
+    updateMapLabel(button, node.index);
+    button.onclick = () => selectMapNode(node.index);
+    button.ondblclick = () => { selectMapNode(node.index); editMindmapGraphNode(); };
     return button;
   }));
-  const active = nodes[mindmapActive];
-  if (active) {
-    const actions = document.createElement('div');
-    actions.className = 'mindmap-node-actions';
-    actions.style.left = Math.max(12, active.x - 42) + 'px';
-    actions.style.top = Math.max(12, active.y - 55) + 'px';
-    const add = document.createElement('button'); add.textContent = '添加子主题'; add.onclick = () => addMindmapItem(mindmapActive, true);
-    const edit = document.createElement('button'); edit.textContent = '编辑'; edit.onclick = editMindmapGraphNode;
-    actions.append(add, edit);
-    if (mindmapActive > 0) {
-      const remove = document.createElement('button'); remove.textContent = '删除'; remove.onclick = () => deleteMindmapItem(mindmapActive);
-      actions.append(remove);
-    }
-    $('mindmap-map-nodes').append(actions);
-    const plus = document.createElement('button');
-    plus.className = 'mindmap-inline-add';
-    plus.style.left = (active.side < 0 ? active.x - 28 : active.x + nodeWidth + 6) + 'px';
-    plus.style.top = (active.y + 12) + 'px';
-    plus.textContent = '+';
-    plus.setAttribute('aria-label', '添加子主题');
-    plus.onclick = () => addMindmapItem(mindmapActive, true);
-    $('mindmap-map-nodes').append(plus);
-  }
-  $('mindmap-map-sibling').disabled = mindmapActive === 0;
-  $('mindmap-delete-node').disabled = mindmapActive === 0;
-  if (center) {
-    view.scrollLeft = Math.max(0, (width - view.clientWidth) / 2);
-    view.scrollTop = Math.max(0, (height - view.clientHeight) / 2);
-  }
+  if (center) revealMapNode($('mindmap-map-nodes').firstElementChild,true);
+  selectMapNode(mindmapActive);
 }
+
+const mapSizeObserver = new ResizeObserver(() => {
+  const view = $('mindmap-map-view');
+  if (!$('mindmap-dialog').open || view.hidden) return;
+  const input = view.querySelector('input');
+  if (input) revealMapNode(input);
+  else renderMindmapGraph(true);
+});
+mapSizeObserver.observe($('mindmap-map-view'));
 function editMindmapGraphNode() {
   const button = $('mindmap-map-nodes').querySelector(`[data-index="${mindmapActive}"]`);
   if (!button) return;
@@ -2616,14 +3326,24 @@ function editMindmapGraphNode() {
   input.value = original;
   input.placeholder = index ? '新主题' : '中心主题';
   input.setAttribute('aria-label', '编辑主题文字');
-  input.oninput = () => { mindmapItems[index].text = input.value; };
+  input.oninput = () => {
+    mindmapItems[index].text = input.value;
+    // A long pasted title can scroll the outer map along with the caret.
+    requestAnimationFrame(() => { if (input.isConnected) revealMapNode(input); });
+  };
   input.onkeydown = event => {
     if (event.key === 'Enter') { event.preventDefault(); input.blur(); }
     else if (event.key === 'Escape') { mindmapItems[index].text = original; input.blur(); }
   };
-  input.onblur = () => { if (mindmapMode === 'map') renderMindmapGraph(); };
+  input.onblur = () => {
+    if (mindmapMode !== 'map' || !input.isConnected) return;
+    updateMapLabel(button, index);
+    input.replaceWith(button);
+    revealMapNode(button);
+  };
   button.replaceWith(input);
-  input.focus();
+  input.focus({preventScroll:true});
+  revealMapNode(input);
   input.select();
 }
 function setMindmapMode(mode) {
@@ -2634,16 +3354,17 @@ function setMindmapMode(mode) {
   $('mindmap-map-view').hidden = !map;
   $('mindmap-map-tools').hidden = !map;
   $('mindmap-view-title').textContent = map ? '思维导图' : '大纲';
-  $('mindmap-view-toggle').innerHTML = map ? outlineViewIcon : mapViewIcon;
+  $('mindmap-view-toggle').replaceChildren(icon(map ? 'list' : 'mindmap'));
   $('mindmap-view-toggle').setAttribute('aria-label', map ? '切换到大纲' : '切换到思维导图');
   $('mindmap-view-toggle').title = map ? '切换到大纲' : '切换到思维导图';
-  if (map) { document.activeElement?.blur(); renderMindmapGraph(); }
+  if (map) { document.activeElement?.blur(); renderMindmapGraph(true); }
   else renderMindmapItems();
 }
 function openMindmapEditor(payload = null, card = null, noteId = current, standalone = false) {
   if (!noteId) return;
   document.activeElement?.blur();
-  mindmapTarget = standalone ? { noteId, standalone: true } : card ? { card, noteId, payload } : null;
+  $('mindmap-error').textContent = '';
+  mindmapTarget = standalone ? { noteId, standalone: true, original: notes.get(noteId) } : card ? { card, noteId, payload } : null;
   mindmapItems = standalone ? outlineFromMindNote(notes.get(noteId)) : payload?.outline?.length ? payload.outline.map(item => ({ depth: Number(item.depth) || 0, text: String(item.text || '') })) : [{ depth: 0, text: '' }];
   mindmapItems[0].depth = 0;
   for (let i = 1; i < mindmapItems.length; i++) mindmapItems[i].depth = Math.max(1, Math.min(4, mindmapItems[i - 1].depth + 1, mindmapItems[i].depth));
@@ -2653,17 +3374,17 @@ function openMindmapEditor(payload = null, card = null, noteId = current, standa
   const note = notes.get(noteId);
   $('mindmap-more').hidden = !standalone || draftId === noteId;
   $('mindmap-more-menu').hidden = true;
-  $('mindmap-pin-note').textContent = note?.pinned ? '取消置顶' : '置顶';
+  $('mindmap-pin-note').replaceChildren(icon('pin'), t(note?.pinned ? '取消置顶' : '置顶'));
   $('mindmap-pin-note').hidden = !!note?.archived;
   $('mindmap-move-note').hidden = !!note?.archived;
-  $('mindmap-archive-note').textContent = note?.archived ? '取消归档' : '归档';
+  $('mindmap-archive-note').replaceChildren(icon('archive'), t(note?.archived ? '取消归档' : '归档'));
   $('mindmap-archive-note').hidden = !standalone || !!note?.deleted;
   $('mindmap-delete-note').hidden = !!note?.deleted;
   $('mindmap-restore-note').hidden = !note?.deleted;
   $('mindmap-map-view').tabIndex = -1;
   if (standalone) $('mindmap-map-view').setAttribute('autofocus', '');
   else $('mindmap-map-view').removeAttribute('autofocus');
-  $('mindmap-dialog').showModal();
+  if (!$('mindmap-dialog').open) $('mindmap-dialog').showModal();
   updateMindmapViewport();
   if (standalone) { renderMindmapGraph(true); $('mindmap-map-view').tabIndex = -1; $('mindmap-map-view').focus({ preventScroll: true }); }
   else $('mindmap-cancel').focus({ preventScroll: true });
@@ -2671,13 +3392,18 @@ function openMindmapEditor(payload = null, card = null, noteId = current, standa
 let mindmapOriginal = '';
 const mindmapState = () => JSON.stringify(mindmapItems.map(item => [item.depth, item.text]));
 function closeMindmapEditor() {
-  if (mindmapState() !== mindmapOriginal && !confirm('思维导图有未保存的更改，确定放弃吗？')) return;
+  if ($('mindmap-save').disabled) return;
+  if (mindmapState() !== mindmapOriginal && !confirm(t('思维导图有未保存的更改，确定放弃吗？'))) return;
   $('mindmap-dialog').close();
 }
 async function showHistory() {
   if (!current) return;
   const id = current;
+  if (!await editorReady(id)) return;
+  const original = notes.get(id);
   const versions = await historyForNote(await allOps(db), key, id);
+  if (id !== current) return;
+  $('history-error').textContent = '';
   $('history-list').replaceChildren(...versions.map(version => {
     const article = document.createElement('article');
     const date = document.createElement('small');
@@ -2689,19 +3415,32 @@ async function showHistory() {
     const restore = document.createElement('button');
     restore.textContent = '恢复此版本';
     restore.onclick = async () => {
-      if (notes.get(id)?.title !== version.title) await changeNote(id, 'title', version.title);
-      if (notes.get(id)?.body !== version.body) await changeNote(id, 'body', version.body);
-      $('history').hidden = true;
-      openEditor(id);
+      const isMap = $('mindmap-dialog').open;
+      if (isMap && mindmapState() !== mindmapOriginal && !confirm(t('这会覆盖导图中尚未保存的修改，继续恢复吗？'))) return;
+      const fields = {};
+      if (original.title !== version.title) fields.title = version.title;
+      if (original.body !== version.body) fields.body = version.body;
+      restore.disabled = true;
+      try {
+        if (Object.keys(fields).length) {
+          await saveFields(id, { ...fields, updatedAt: Date.now() }, { expected: new Map([[id, original.stamps]]) });
+        }
+        $('history').close();
+        openEditor(id);
+      } catch (error) { $('history-error').textContent = failureText(error); }
+      finally { restore.disabled = false; }
     };
     article.append(date, title, preview, restore);
     return article;
   }));
   if (!versions.length) $('history-list').textContent = '还没有历史版本';
-  $('more-menu').hidden = true;
-  $('history').hidden = false;
+  showEditorMenu();
+  $('mindmap-more-menu').hidden = true;
+  $('history').showModal();
+  $('history').scrollTop = 0;
 }
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('/sw.js').catch(console.warn);
+initPreviewStatus();
 $('connect').onclick = migrateLegacy;
 $('enable-sync').onclick = connectSync;
 $('disable-sync').onclick = disableSync;
@@ -2719,6 +3458,28 @@ $('reset-dialog').oncancel=event=>{ if(resetting) event.preventDefault(); };
 $('reset-dialog').onclose=()=>$('reset-form').reset();
 $('passphrase').onkeydown = event => { if (event.key === 'Enter') $('connect').click(); };
 initializePreferences();
+const importReview = initImportReview({
+  state() {
+    // Starting or pausing a focus session does not write any note fields.
+    const protectedLinks = focusTimer.taskId ? new Map(links).set(focusTimer.taskId, []) : links;
+    return { notes, links: protectedLinks, undo: aiUndo };
+  },
+  canImport: () => !localIssues.has('aiUndo') && !selectMode && !postingMemo &&
+    !resetting && view !== 'trash' && view !== 'archived',
+  source: availableSource, plain: editableBody, toast, closeSettings, failure: failureText,
+  commit({ changes, expected }, undoing) {
+    const options = { expected, expectedMeta: { aiUndo: undoCipher } };
+    if (undoing) { options.meta = { aiUndo: null }; options.protectSources = true; }
+    else options.remember = true;
+    return saveChanges(changes, options);
+  },
+  navigate(target) {
+    if (!$('editor').hidden || selectMode || !$('settings-panel').hidden || !$('category-panel').hidden) return;
+    planFilter = memoFilter = 'all';
+    query = $('search').value = '';
+    setTab(target);
+  }
+});
 function openPreference(kind) {
   const dialog = $('preference-dialog');
   const options = kind === 'language' ? [['zh-CN', '简体中文'], ['en', 'English']] : [['system', '跟随系统'], ['light', '浅色'], ['dark', '深色']];
@@ -2731,7 +3492,9 @@ function openPreference(kind) {
     button.setAttribute('role', 'radio');
     button.setAttribute('aria-checked', String(value === selected));
     const text = document.createElement('span'); text.textContent = t(label);
-    const check = document.createElement('span'); check.className = 'preference-check'; check.setAttribute('aria-hidden', 'true'); check.textContent = value === selected ? '✓' : '';
+    const check = document.createElement('span'); check.className = 'preference-check'; check.setAttribute('aria-hidden', 'true');
+    if (value === selected) check.append(icon('check'));
+    if (kind === 'theme') button.append(icon({system:'monitor', light:'sun', dark:'moon'}[value]));
     button.append(text, check);
     button.onclick = () => {
       dialog.close();
@@ -2748,6 +3511,12 @@ $('preference-close').onclick = () => $('preference-dialog').close();
 $('preference-dialog').onclick = event => { if (event.target === $('preference-dialog')) $('preference-dialog').close(); };
 $('glass-toggle').onchange = event => setGlass(event.target.checked);
 $('settings-back').onclick = closeSettings;
+$('settings-panel').addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !event.isComposing) {
+    event.preventDefault();
+    closeSettings();
+  }
+});
 $('settings-panel').onclick = event => { if (event.target === $('settings-panel')) closeSettings(); };
 $('open-archive').onclick = () => { closeSettings(); setView('archived'); };
 $('open-trash').onclick = () => { closeSettings(); setView('trash'); };
@@ -2780,18 +3549,26 @@ $('open-update').onclick = async () => {
   } catch { $('update-status').textContent = '无法打开下载页'; }
 };
 window.surgeHandleBack = () => {
-  const modal = [...document.querySelectorAll('dialog[open]')].at(-1);
+  const modal = document.activeElement?.closest('dialog[open]') || [...document.querySelectorAll('dialog[open]')].at(-1);
   if (modal) {
     if (modal.id === 'record-dialog' && recorder?.state === 'recording') $('record-cancel').click();
+    else if (modal.id === 'ai-dialog') $('ai-close').click();
+    else if (modal.id === 'todo-dialog') requestTaskClose();
+    else if (modal.id === 'memo-dialog') requestMemoClose();
+    else if (modal.id === 'share-dialog') $('share-cancel').click();
     else if (modal.id === 'mindmap-dialog') closeMindmapEditor();
     else if (modal.id === 'drawing-dialog') closeDrawingEditor();
     else modal.close();
     return true;
   }
   if (!$('settings-panel').hidden) { closeSettings(); return true; }
-  if (!$('history').hidden) { $('history').hidden = true; return true; }
-  if (!$('editor').hidden) { $('back').click(); return true; }
+  if (!$('editor').hidden) {
+    if (!$('background-strip').hidden || !$('more-menu').hidden) showEditorMenu();
+    else $('back').click();
+    return true;
+  }
   if (selectMode) { exitSelection(); render(); return true; }
+  if (query) { clearSearch(); return true; }
   if (tab !== 'notes') { setTab('notes'); return true; }
   if (view === 'trash' || view === 'archived') { setView('all'); return true; }
   if (!$('category-panel').hidden) {
@@ -2806,12 +3583,35 @@ $('fab').onclick = createForTab;
 $('create-mindmap-inline').onclick = convertDraftToMindmap;
 $('clear-trash').onclick = async () => {
   const ids = [...notes.values()].filter(note => note.deleted && !note.purged && !isFolderRecord(note)).map(note => note.id);
-  if (!ids.length || !confirm(`清空回收站中的 ${ids.length} 项？`)) return;
-  for (const id of ids) await purgeNote(id);
-  render();
+  if (!ids.length || !confirm(t(`清空回收站中的 ${ids.length} 项？`))) return;
+  try { await purgeNotes(ids); } catch (error) { toast(failureText(error)); }
 };
-$('todo-close').onclick = () => $('todo-dialog').close();
-$('todo-dialog').onclick = event => { if (event.target === $('todo-dialog')) $('todo-dialog').close(); };
+$('start-focus').onclick = () => {
+  if (!editingTodoId || !todoOriginal) return;
+  if (JSON.stringify(taskEditorState()) !== initialTaskState) {
+    $('todo-error').textContent = t('请先保存修改，再开始计时。');
+    $('todo-error').scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  $('todo-dialog').close();
+  focusTimer.start(editingTodoId);
+};
+$('todo-close').onclick = requestTaskClose;
+const hideFirstLineOption = () => { $('first-step').hidden = true; };
+$('todo-edit-items').addEventListener('input', hideFirstLineOption);
+$('todo-edit-items').addEventListener('click', event => { if (event.target.closest('button')) hideFirstLineOption(); });
+$('todo-edit-items').addEventListener('keydown', event => {
+  if (event.altKey || ['Backspace', 'Enter'].includes(event.key)) hideFirstLineOption();
+});
+$('todo-title').addEventListener('input', hideFirstLineOption);
+$('todo-dialog').oncancel = event => { event.preventDefault(); requestTaskClose(); };
+$('todo-dialog').onclick = event => { if (event.target === $('todo-dialog')) requestTaskClose(); };
+$('todo-dialog').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    event.preventDefault();
+    $('todo-done').click();
+  }
+}, true);
 $('todo-reminder-button').onclick = openReminderDialog;
 $('reminder-prev').onclick = () => { reminderMonth = new Date(reminderMonth.getFullYear(), reminderMonth.getMonth() - 1, 1); renderReminderCalendar(); };
 $('reminder-next').onclick = () => { reminderMonth = new Date(reminderMonth.getFullYear(), reminderMonth.getMonth() + 1, 1); renderReminderCalendar(); };
@@ -2829,73 +3629,118 @@ $('reminder-confirm').onclick = () => {
   if (!Number.isInteger(hour) || !Number.isInteger(minute)) { $('reminder-error').textContent = '选择提醒时间'; return; }
   const date = new Date(reminderSelectedDate.getFullYear(), reminderSelectedDate.getMonth(), reminderSelectedDate.getDate(), hour, minute);
   const rule = $('reminder-repeat').value;
-  if (!reminderOccurrences(date.getTime(), rule, $('reminder-lunar').checked).length) { $('reminder-error').textContent = '选择未来的提醒时间'; return; }
+  if (!reminderOccurrences(date.getTime(), rule, $('reminder-lunar').checked, Date.now(), 1).length) { $('reminder-error').textContent = '选择未来的提醒时间'; return; }
   $('todo-reminder').value = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
   todoReminderRule = rule;
   todoReminderLunar = $('reminder-lunar').checked;
   updateTodoDateText();
   $('reminder-dialog').close();
 };
-$('todo-add-item').onclick = () => addTodoEditItem().querySelector('input[type=text]').focus();
-$('todo-done').onclick = async () => {
-  const items = [...$('todo-edit-items').children].map(row => ({ done: row.querySelector('input[type=checkbox]').checked, text: row.querySelector('input[type=text]').value.trim() })).filter(item => item.text);
-  const checklist = items.length > 1 || (!$('todo-title').hidden && !!$('todo-title').value.trim() && $('todo-title').value.trim() !== items[0]?.text);
-  const title = checklist ? ($('todo-title').value.trim() || '待办清单') : (items[0]?.text || '');
-  if (!title) { $('todo-dialog').close(); return; }
+$('todo-add-item').onclick = () => { hideFirstLineOption(); focusTodoEditInput(addTodoEditItem()); };
+async function saveTask(action) {
+  const state = taskEditorState();
+  const original = todoOriginal;
+  const creating = !editingTodoId;
   const id = editingTodoId || crypto.randomUUID();
-  const when = $('todo-reminder').value ? new Date($('todo-reminder').value).getTime() : 0;
-  if (when && !await ensureNotificationPermission()) return;
-  if (noteKind(notes.get(id) || {}) !== 'todo' || !editingTodoId) await save(id, 'kind', 'todo');
-  if (notes.get(id)?.title !== title) await changeNote(id, 'title', title);
-  const body = todoBody(items);
-  if (notes.get(id)?.body !== body) await changeNote(id, 'body', body);
-  if ((notes.get(id)?.reminderAt || 0) !== when) await changeNote(id, 'reminderAt', when);
-  if ((notes.get(id)?.reminderRule || 'none') !== (when ? todoReminderRule : 'none')) await changeNote(id, 'reminderRule', when ? todoReminderRule : 'none');
-  if (!!notes.get(id)?.reminderLunar !== (when && todoReminderLunar)) await changeNote(id, 'reminderLunar', !!(when && todoReminderLunar));
-  if (!notes.get(id)?.updatedAt) await changeNote(id, 'updatedAt', Date.now());
-  if (checklist) todoExpanded.add(id); else todoExpanded.delete(id);
-  $('todo-dialog').close();
-  render();
-  if (when) requestExactAlarmIfNeeded();
-};
-$('todo-archive').onclick = async () => { if (editingTodoId) await changeNote(editingTodoId, 'archived', !notes.get(editingTodoId).archived); $('todo-dialog').close(); render(); };
-$('todo-delete').onclick = async () => { if (editingTodoId) await changeNote(editingTodoId, 'deleted', true); $('todo-dialog').close(); };
-$('todo-restore').onclick = async () => { if (editingTodoId) await changeNote(editingTodoId, 'deleted', false); $('todo-dialog').close(); };
+  const controls = $('todo-dialog').querySelectorAll('input,button');
+  const dirty = JSON.stringify(state) !== initialTaskState;
+  if (action === 'save' && !creating && !dirty) return $('todo-dialog').close();
+  if ((!state.items.length && action === 'save') || (action === 'archive' && dirty && !state.items.length)) {
+    $('todo-error').textContent = t('请填写至少一项待办');
+    return;
+  }
+  if (action === 'save' && (!$('todo-day').validity.valid || (state.day && !validDay(state.day)))) return $('todo-day').reportValidity();
+  if (action === 'delete' && !confirm(t('将这条待办移至回收站？'))) return;
+  const expected = new Map();
+  if (original) expected.set(id, original.stamps);
+  if (todoSource) expected.set(todoSource.id, todoSource.stamps);
+  controls.forEach(control => control.disabled = true);
+  try {
+    const changedAlarm = state.reminderAt && state.reminderAt !== original?.reminderAt && action === 'save';
+    if (changedAlarm && !await ensureNotificationPermission()) {
+      $('todo-error').textContent = t('请允许通知权限，或移除提醒后保存');
+      return;
+    }
+    const checklist = state.items.length > 1 || (state.title && state.title !== state.items[0]?.text);
+    const title = checklist ? (state.title || t('待办清单')) : state.items[0]?.text;
+    const edits = action === 'save' || (dirty && action === 'archive');
+    const fields = edits ? taskFields(original, { ...state, title }) : {};
+    if (action === 'archive') fields.archived = !original.archived;
+    if (action === 'delete' || action === 'restore') fields.deleted = action === 'delete';
+    if (!Object.keys(fields).length) return $('todo-dialog').close();
+    fields.updatedAt = Date.now();
+    const result = await saveFields(id, fields, { expected });
+    if (checklist) todoExpanded.add(id); else todoExpanded.delete(id);
+    $('todo-dialog').close();
+    if (creating && tab === 'todos') {
+      const saved = result.get(id);
+      if (query) query = $('search').value = '';
+      if ((planFilter === 'done') !== todoDone(saved) || (planFilter === 'week' && plannedDay(saved) !== weekDay) ||
+          (planFilter === 'unscheduled' && plannedDay(saved)) || (planFilter === 'today' && plannedDay(saved) !== dayKey())) planFilter = 'all';
+      if (todoDone(saved)) completedTodosOpen = true;
+    }
+    render();
+    const message = action === 'delete' ? '已移至回收站' : action === 'restore' ? '已恢复' : action === 'archive' ?
+      (original.archived ? '已取消归档' : '已归档') : creating ? (todoSourceId ? '已创建关联待办' : '已添加待办') : '待办已更新';
+    undoTask(original, result.get(id), fields, message);
+    if (changedAlarm) requestExactAlarmIfNeeded();
+  } catch (error) {
+    $('todo-error').textContent = failureText(error);
+    $('todo-error').scrollIntoView({ block: 'nearest' });
+  } finally { controls.forEach(control => control.disabled = false); }
+}
+$('todo-done').onclick = () => saveTask('save');
+$('todo-archive').onclick = () => saveTask('archive');
+$('todo-delete').onclick = () => saveTask('delete');
+$('todo-restore').onclick = () => saveTask('restore');
 $('back').onclick = closeEditor;
 $('batch-cancel').onclick = () => { exitSelection(); render(); };
-$('batch-pin').onclick = async () => {
-  const ids = [...selectedNotes];
-  const pin = !ids.every(id => notes.get(id)?.pinned);
-  for (const id of ids) await changeNote(id, 'pinned', pin);
-  exitSelection(); render();
-};
-$('batch-archive').onclick = async () => {
-  const ids = [...selectedNotes];
-  const archived = view !== 'archived';
-  for (const id of ids) if (!!notes.get(id)?.archived !== archived) await changeNote(id, 'archived', archived);
-  exitSelection(); render();
-};
+async function editSelection(field, value) {
+  const changes = [...selectedNotes].filter(id => notes.has(id) && notes.get(id)[field] !== value)
+    .map(id => ({ id, fields: { [field]: value } }));
+  try {
+    if (changes.length) {
+      const before = changes.map(({ id }) => ({ id, fields: { [field]: notes.get(id)[field], updatedAt: notes.get(id).updatedAt } }));
+      const saved = await saveGroup(changes);
+      const expected = new Map([...saved].map(([id, note]) => [id, note.stamps]));
+      const message = field === 'pinned' ? (value ? '已置顶' : '已取消置顶') :
+        field === 'archived' ? (value ? '已归档' : '已取消归档') : value ? '已移至回收站' : '已恢复';
+      toast(t(message), '撤销', () => saveChanges(before, { expected }));
+    }
+    exitSelection(); render();
+  } catch (error) { toast(failureText(error)); }
+}
+$('batch-pin').onclick = () => editSelection('pinned', ![...selectedNotes].every(id => notes.get(id)?.pinned));
+$('batch-archive').onclick = () => editSelection('archived', view !== 'archived');
 $('batch-move').onclick = () => openMoveDialog([...selectedNotes]);
-$('batch-restore').onclick = async () => {
-  for (const id of [...selectedNotes]) await changeNote(id, 'deleted', false);
-  exitSelection(); render();
-};
+$('batch-restore').onclick = () => editSelection('deleted', false);
 $('batch-delete').onclick = async () => {
+  if (view !== 'trash') return editSelection('deleted', true);
   const ids = [...selectedNotes];
-  if (view === 'trash') {
-    if (!confirm(`彻底删除选中的 ${ids.length} 项？此操作无法撤销。`)) return;
-    for (const id of ids) await purgeNote(id);
-  } else for (const id of ids) await changeNote(id, 'deleted', true);
-  exitSelection(); render();
+  if (!confirm(t(`彻底删除选中的 ${ids.length} 项？此操作无法撤销。`))) return;
+  try {
+    await purgeNotes(ids);
+    exitSelection(); render();
+  } catch (error) { toast(failureText(error)); }
 };
 $('move-note').onclick = () => openMoveDialog([current]);
 $('move-cancel').onclick = () => $('move-dialog').close();
 $('move-save').onclick = async () => {
   const folder = $('move-folder').value;
-  $('move-dialog').close();
-  for (const id of moveTargets) if (notes.get(id)?.folder !== folder) await changeNote(id, 'folder', folder);
-  moveTargets = [];
-  exitSelection(); render();
+  const ids = moveTargets.filter(id => notes.has(id) && notes.get(id).folder !== folder);
+  const changes = ids.filter(id => id !== draftId).map(id => ({ id, fields: { folder } }));
+  $('move-save').disabled = true;
+  try {
+    if (changes.length) {
+      const result = await saveGroup(changes);
+      if (mindmapTarget?.standalone && result.has(current)) mindmapTarget.original = result.get(current);
+    }
+    if (draftId && ids.includes(draftId)) await changeNote(draftId, 'folder', folder);
+    $('move-dialog').close();
+    moveTargets = [];
+    exitSelection(); render();
+  } catch (error) { $('move-error').textContent = failureText(error); }
+  finally { $('move-save').disabled = false; }
 };
 for (const id of ['edit-undo', 'edit-redo', 'show-format', 'hide-format']) {
   $(id).addEventListener('pointerdown', event => event.preventDefault());
@@ -2908,24 +3753,58 @@ document.querySelectorAll('[data-format]').forEach(button => {
   button.addEventListener('pointerdown', event => event.preventDefault());
   button.onclick = () => applyFormat(button.dataset.format);
 });
+function showEditorMenu(id = null) {
+  for (const [menu, trigger] of [['more-menu', 'more'], ['background-strip', 'background-button']]) {
+    $(menu).hidden = id !== menu;
+    $(trigger).setAttribute('aria-expanded', String(id === menu));
+  }
+}
+function toggleEditorMenu(id, event) {
+  const open = $(id).hidden;
+  showEditorMenu(open ? id : null);
+  if (open && !event.detail) ($(id).querySelector('button.active') || $(id).querySelector('button:not([hidden])'))?.focus();
+}
+$('editor').addEventListener('pointerdown', event => {
+  if (!event.target.closest('#more, #more-menu, #background-button, #background-strip')) showEditorMenu();
+});
+$('editor').addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.isComposing) return;
+  const trigger = $('editor').querySelector('.editor-top [aria-expanded="true"]');
+  if (trigger) {
+    event.preventDefault();
+    showEditorMenu();
+    trigger.focus();
+  }
+});
 for (const [id, label] of backgrounds) {
   const button = document.createElement('button');
   button.type = 'button';
   button.dataset.background = id;
+  button.append(icon('check'));
   button.setAttribute('aria-label', label);
   button.title = label;
   button.onclick = async () => {
     if (!current) return;
-    $('editor').dataset.background = id;
-    $('background-strip').hidden = true;
-    await changeNote(current, 'background', id);
+    const noteId = current;
+    showEditorMenu();
+    try {
+      const note = notes.get(noteId);
+      if (!note || backgroundColor(note) === id) return;
+      const old = note.background;
+      const background = old && typeof old === 'object' && !Array.isArray(old) ? { ...old, color:id } : id;
+      await changeNote(noteId, 'background', background);
+      if (current === noteId) $('editor').dataset.background = id;
+    } catch { /* The prior background stays visible. changeNote reports the failure. */ }
   };
   $('background-strip').append(button);
 }
-$('background-button').onclick = () => {
-  $('background-strip').hidden = !$('background-strip').hidden;
-  for (const button of $('background-strip').children) button.classList.toggle('active', button.dataset.background === $('editor').dataset.background);
-  $('more-menu').hidden = true;
+$('background-button').onclick = event => {
+  for (const button of $('background-strip').children) {
+    const selected = button.dataset.background === $('editor').dataset.background;
+    button.classList.toggle('active',selected);
+    button.setAttribute('aria-pressed',String(selected));
+  }
+  toggleEditorMenu('background-strip', event);
 };
 $('note-body').addEventListener('scroll', hideAttachmentActions);
 $('note-body').addEventListener('click', event => { if (!event.target.closest('.rich-attachment')) hideAttachmentActions(); });
@@ -2966,8 +3845,17 @@ document.querySelectorAll('[data-attachment-action]').forEach(button => button.o
       const caption = input.value.trim();
       removeInput();
       if (caption !== (payload.caption || '')) {
-        payload.caption = caption;
-        replaceAttachmentPayload(card, { ...payload });
+        replaceAttachmentPayload(card, { ...payload, caption }).then(() => {
+          payload.caption = caption;
+        }).catch(error => {
+          if (card.isConnected) {
+            committed = false;
+            card.append(input);
+            input.onblur = commit;
+            input.focus();
+          }
+          toast(failureText(error));
+        });
       }
     };
     card.append(input);
@@ -3028,16 +3916,24 @@ $('category-create').onclick = () => openFolderDialog();
 $('category-edit').onclick = () => { if (selectedCategories.size === 1) openFolderDialog('rename', [...selectedCategories][0]); };
 $('category-delete').onclick = async () => {
   const folders = [...selectedCategories];
-  if (!folders.length || !confirm(`删除选中的 ${folders.length} 个分类？其中的笔记会移到未分类。`)) return;
-  for (const folder of folders) await removeFolder(folder);
-  categorySelectMode = false; selectedCategories.clear(); render();
+  if (!folders.length || !confirm(t(`删除选中的 ${folders.length} 个分类？其中的笔记会移到未分类。`))) return;
+  try {
+    await removeFolders(new Set(folders));
+    categorySelectMode = false; selectedCategories.clear(); render();
+  } catch (error) { toast(failureText(error)); }
 };
 $('category-pin').onclick = async () => {
   const folders = [...selectedCategories];
   if (!folders.length) return;
-  const pin = !folders.every(categoryPinned);
-  for (const folder of folders) await setCategoryPinned(folder, pin);
-  categorySelectMode = false; selectedCategories.clear(); render();
+  const pinned = !folders.every(categoryPinned);
+  const changes = folders.flatMap(name => {
+    const records = categoryRecords(name);
+    return records.length ? records.filter(note => !!note.pinned !== pinned).map(({ id }) => ({ id, fields: { pinned } })) : [newFolder(name, pinned)];
+  });
+  try {
+    await saveGroup(changes);
+    categorySelectMode = false; selectedCategories.clear(); render();
+  } catch (error) { toast(failureText(error)); }
 };
 $('folder-manage-close').onclick = () => $('folder-manage-dialog').close();
 let folderComposing = false, saveAfterComposition = false;
@@ -3054,28 +3950,35 @@ $('folder-dialog').querySelector('form').onsubmit = event => {
   else saveFolder(event);
 };
 $('folder-cancel').onclick = () => $('folder-dialog').close();
-$('memo-input')?.addEventListener('input', event => {
-  event.target.style.height = 'auto';
-  event.target.style.height = Math.min(240, event.target.scrollHeight) + 'px';
-  updateMemoSubmit();
-});
+$('memo-input').addEventListener('input', persistDraft);
 $('memo-input')?.addEventListener('keydown', event => {
   if (event.isComposing || event.keyCode === 229) return;
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); $('memo-submit').click(); }
 });
-$('memo-submit')?.addEventListener('click', submitMemo);
-$('memo-edit-cancel')?.addEventListener('click', () => $('memo-dialog').close());
-$('memo-dialog')?.addEventListener('click', event => { if (event.target === $('memo-dialog')) $('memo-dialog').close(); });
-$('memo-form')?.addEventListener('submit', async event => {
+$('memo-submit').onclick = () => submitMemo();
+$('memo-plan').onclick = () => submitMemo(true);
+function requestMemoClose() {
+  if ($('memo-form').querySelector('[type=submit]').disabled) return;
+  if (memoOriginal?.body === $('memo-edit-text').value || confirm(t('要放弃未保存的随笔修改吗？'))) $('memo-dialog').close();
+}
+$('memo-edit-cancel').onclick = requestMemoClose;
+$('memo-dialog').oncancel = event => { event.preventDefault(); requestMemoClose(); };
+$('memo-dialog').onclick = event => { if (event.target === $('memo-dialog')) requestMemoClose(); };
+$('memo-restore').onclick = async () => { if (await changeMemo(memoOriginal, 'deleted', false)) $('memo-dialog').close(); };
+$('memo-unarchive').onclick = async () => { if (await changeMemo(memoOriginal, 'archived', false)) $('memo-dialog').close(); };
+$('memo-form').addEventListener('submit', async event => {
   event.preventDefault();
-  const id = editingMemoId;
   const body = $('memo-edit-text').value.trim();
-  if (!id || !body) return;
-  $('memo-dialog').close();
-  editingMemoId = null;
-  if (notes.get(id)?.body !== body) await changeNote(id, 'body', body);
+  if (!editingMemoId || !body || memoOriginal.deleted) return;
+  const submit = $('memo-form').querySelector('[type=submit]');
+  submit.disabled = true;
+  try {
+    if (memoOriginal.body !== body) await saveFields(editingMemoId, { body, updatedAt: Date.now() }, { expected: new Map([[editingMemoId, memoOriginal.stamps]]) });
+    $('memo-dialog').close();
+  } catch (error) { $('memo-error').textContent = failureText(error); }
+  finally { submit.disabled = false; }
 });
-$('memo-dialog')?.addEventListener('close', () => { editingMemoId = null; });
+$('memo-dialog').addEventListener('close', () => { editingMemoId = memoOriginal = null; });
 updateMemoSubmit();
 $('search').onfocus = closeCategoryPanel;
 $('search').oninput = event => { query = event.target.value.toLowerCase().trim(); render(); };
@@ -3088,6 +3991,16 @@ function resizeNoteTitle() {
   title.style.height = 'auto';
   title.style.height = title.scrollHeight + 'px';
 }
+// Rotation and the keyboard can change title wrapping without an input event.
+let measuredTitleWidth = 0;
+const titleSizeObserver = new ResizeObserver(([entry]) => {
+  const width = entry.contentRect.width;
+  if (width > 0 && Math.abs(width - measuredTitleWidth) > 0.5) {
+    measuredTitleWidth = width;
+    resizeNoteTitle();
+  }
+});
+titleSizeObserver.observe($('note-title'));
 $('note-title').addEventListener('keydown', event => {
   if (handleHistoryKey(event)) return;
   if (event.key === 'Enter' && !event.isComposing) event.preventDefault();
@@ -3353,13 +4266,25 @@ $('note-folder-create').onclick = () => {
   $('note-folder-dialog').close();
   if (id) openFolderDialog('create', '', id);
 };
-$('pin-note').onclick = async () => { const id = current; await changeNote(id, 'pinned', !notes.get(id).pinned); openEditor(id); };
-$('archive-note').onclick = async () => { if (!current) return; const id = current; await changeNote(id, 'archived', !notes.get(id).archived); $('more-menu').hidden = true; closeEditor(); };
-$('delete-note').onclick = async () => { const id = current; await changeNote(id, 'deleted', true); $('editor').hidden = true; current = null; };
-$('restore-note').onclick = async () => { const id = current; await changeNote(id, 'deleted', false); $('more-menu').hidden = true; openEditor(id); };
+async function noteMenuAction(field, value) {
+  const id = current;
+  if (!await editorReady(id)) return;
+  showEditorMenu();
+  try {
+    await changeNote(id, field, value);
+    if (id !== current) return;
+    if (field === 'pinned') $('pin-note').replaceChildren(icon('pin'), t(value ? '取消置顶' : '置顶'));
+    else if (field === 'deleted' && !value) openEditor(id);
+    else closeEditor();
+  } catch { /* changeNote reports the error without closing the editor. */ }
+}
+$('pin-note').onclick = () => noteMenuAction('pinned', !notes.get(current)?.pinned);
+$('archive-note').onclick = () => noteMenuAction('archived', !notes.get(current)?.archived);
+$('delete-note').onclick = () => noteMenuAction('deleted', true);
+$('restore-note').onclick = () => noteMenuAction('deleted', false);
 $('history-note').onclick = showHistory;
-$('history-close').onclick = () => { $('history').hidden = true; };
-$('more').onclick = () => $('more-menu').hidden = !$('more-menu').hidden;
+$('history-close').onclick = () => $('history').close();
+$('more').onclick = event => toggleEditorMenu('more-menu', event);
 $('sync-now').onclick = sync;
 $('settings').onclick = showSettings;
 for (const input of ['image', 'camera', 'file', 'audio']) {
@@ -3390,23 +4315,22 @@ $('image-from-camera').onclick = () => { $('image-source-dialog').close(); $('pi
 $('image-source-cancel').onclick = () => $('image-source-dialog').close();
 $('mindmap-cancel').onclick = closeMindmapEditor;
 $('mindmap-more').onclick = () => $('mindmap-more-menu').hidden = !$('mindmap-more-menu').hidden;
-$('mindmap-history-note').onclick = () => { $('mindmap-dialog').close(); showHistory(); };
+$('mindmap-history-note').onclick = showHistory;
 $('mindmap-pin-note').onclick = async () => {
-  if (!current) return;
-  await changeNote(current, 'pinned', !notes.get(current).pinned);
-  $('mindmap-pin-note').textContent = notes.get(current).pinned ? '取消置顶' : '置顶';
-  $('mindmap-more-menu').hidden = true;
+  if (!current || !mindmapTarget?.standalone) return;
+  const { noteId: id, original } = mindmapTarget;
+  try {
+    const result = await saveFields(id, { pinned: !original.pinned, updatedAt: Date.now() }, { expected: new Map([[id, original.stamps]]) });
+    if (id !== mindmapTarget?.noteId) return;
+    mindmapTarget.original = result.get(id);
+    $('mindmap-pin-note').replaceChildren(icon('pin'), t(notes.get(id).pinned ? '取消置顶' : '置顶'));
+    $('mindmap-more-menu').hidden = true;
+  } catch (error) { $('mindmap-error').textContent = failureText(error); }
 };
-$('mindmap-archive-note').onclick = async () => { if (!current) return; const id = current; await changeNote(id, 'archived', !notes.get(id).archived); $('mindmap-more-menu').hidden = true; $('mindmap-dialog').close(); current = null; render(); };
+$('mindmap-archive-note').onclick = () => saveMindmap({ archived: !mindmapTarget.original.archived });
 $('mindmap-move-note').onclick = () => { $('mindmap-more-menu').hidden = true; openMoveDialog([current]); };
-$('mindmap-delete-note').onclick = async () => {
-  if (current) await changeNote(current, 'deleted', true);
-  $('mindmap-dialog').close(); current = null; render();
-};
-$('mindmap-restore-note').onclick = async () => {
-  if (current) await changeNote(current, 'deleted', false);
-  $('mindmap-dialog').close(); current = null; render();
-};
+$('mindmap-delete-note').onclick = () => saveMindmap({ deleted: true });
+$('mindmap-restore-note').onclick = () => saveMindmap({ deleted: false });
 $('mindmap-add').onclick = () => addMindmapItem(mindmapActive, mindmapActive === 0);
 $('mindmap-add-sibling').onclick = () => addMindmapItem(mindmapActive);
 $('mindmap-add-child').onclick = () => addMindmapItem(mindmapActive, true);
@@ -3414,30 +4338,61 @@ $('mindmap-indent').onclick = () => shiftMindmapItem(mindmapActive, 1);
 $('mindmap-outdent').onclick = () => shiftMindmapItem(mindmapActive, -1);
 $('mindmap-view-toggle').onclick = () => setMindmapMode(mindmapMode === 'outline' ? 'map' : 'outline');
 $('mindmap-edit-node').onclick = editMindmapGraphNode;
+$('mindmap-center').onclick = () => selectMapNode(0, true);
 $('mindmap-map-sibling').onclick = () => addMindmapItem(mindmapActive);
 $('mindmap-map-child').onclick = () => addMindmapItem(mindmapActive, true);
 $('mindmap-delete-node').onclick = () => deleteMindmapItem(mindmapActive);
-$('mindmap-save').onclick = async () => {
-  if (!mindmapItems[0]?.text.trim()) { toast('输入中心主题'); return; }
-  const outline = mindmapItems.filter(item => item.text.trim()).map((item, index) => ({ depth: index ? Math.max(1, item.depth) : 0, text: item.text.trim() }));
-  if (mindmapTarget?.standalone) {
-    const id = mindmapTarget.noteId;
-    if (notes.get(id)?.title !== outline[0].text) await changeNote(id, 'title', outline[0].text);
-    const body = mindNoteBody(outline);
-    if (notes.get(id)?.body !== body) await changeNote(id, 'body', body);
+async function saveMindmap(extra = {}) {
+  const save = $('mindmap-save');
+  if (save.disabled) return;
+  if (!mindmapItems[0]?.text.trim()) { $('mindmap-error').textContent = '输入中心主题'; return; }
+  const outline = mindmapItems.filter(item => item.text.trim()).map((item, index) => ({
+    depth: index ? Math.max(1, item.depth) : 0, text: item.text.trim()
+  }));
+  const target = mindmapTarget;
+  save.disabled = true;
+  $('mindmap-more-menu').hidden = true;
+  $('mindmap-error').textContent = '';
+  try {
+    if (target?.standalone) {
+      const { noteId: id, original } = target;
+      const creating = draftId === id;
+      const fields = { ...extra };
+      if (creating) {
+        fields.kind = 'mindmap';
+        if (original.folder) fields.folder = original.folder;
+        if (original.pinned) fields.pinned = true;
+        if (original.background !== 'paper') fields.background = original.background;
+      }
+      if (creating || mindmapState() !== mindmapOriginal) {
+        if (original.title !== outline[0].text) fields.title = outline[0].text;
+        const body = mindNoteBody(outline);
+        if (original.body !== body) fields.body = body;
+      }
+      if (Object.keys(fields).length) {
+        fields.updatedAt = Date.now();
+        await saveFields(id, fields, { expected: new Map([[id, original.stamps]]) });
+      }
+      if (creating) draftId = null;
+      current = null;
+      render();
+    } else {
+      const data = bytesToUrl(new TextEncoder().encode(outlineToSvg(outline)));
+      const payload = {
+        kind: 'mindmap', name: '思维导图.svg', mime: 'image/svg+xml', data, outline,
+        caption: target?.payload?.caption || '', scale: target?.payload?.scale || 1
+      };
+      if (target?.card) {
+        if (!target.card.isConnected) throw staleWrite();
+        await replaceAttachmentPayload(target.card, payload);
+      } else await storePayload(payload, target?.noteId || current);
+    }
     $('mindmap-dialog').close();
     mindmapTarget = null;
-    current = null;
-    render();
-    return;
-  }
-  const data = bytesToUrl(new TextEncoder().encode(outlineToSvg(outline)));
-  const payload = { kind: 'mindmap', name: '思维导图.svg', mime: 'image/svg+xml', data, outline, caption: mindmapTarget?.payload?.caption || '', scale: mindmapTarget?.payload?.scale || 1 };
-  $('mindmap-dialog').close();
-  if (mindmapTarget?.card?.isConnected) await replaceAttachmentPayload(mindmapTarget.card, payload);
-  else await storePayload(payload, mindmapTarget?.noteId || current);
-  mindmapTarget = null;
-};
+  } catch (error) { $('mindmap-error').textContent = failureText(error); }
+  finally { save.disabled = false; }
+}
+$('mindmap-save').onclick = () => saveMindmap();
 $('mindmap-dialog').addEventListener('close', () => {
   if (mindmapTarget?.standalone && draftId === mindmapTarget.noteId) { discardDraft(); current = null; render(); }
   mindmapTarget = null;
@@ -3481,7 +4436,7 @@ function snapshotDrawing() {
   updateDrawingHistoryButtons();
 }
 function closeDrawingEditor() {
-  if (drawingHistory[drawingHistoryIndex] !== drawingHistory[0] && !confirm('画板有未保存的更改，确定放弃吗？')) return;
+  if (drawingHistory[drawingHistoryIndex] !== drawingHistory[0] && !confirm(t('画板有未保存的更改，确定放弃吗？'))) return;
   $('drawing-dialog').close();
 }
 $('drawing-dialog').addEventListener('cancel', event => { event.preventDefault(); closeDrawingEditor(); });
@@ -3660,7 +4615,40 @@ window.visualViewport?.addEventListener('resize', () => { updateEditorViewport()
 window.visualViewport?.addEventListener('scroll', () => { updateEditorViewport(); updateMindmapViewport(); updateTodoViewport(); });
 window.addEventListener('resize', () => { updateEditorViewport(); updateMindmapViewport(); updateTodoViewport(); });
 window.addEventListener('online', sync);
-window.addEventListener('popstate', () => { $('settings-panel').hidden = true; });
+window.addEventListener('popstate', () => setSettingsVisible(false));
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { sync(); queueReminderSync(); } });
 setInterval(sync, 30000);
-await bootstrap();
+function refreshDay() {
+  const minute = Math.floor(Date.now() / 60000);
+  const refreshTimes = minute !== lastMinute && tab === 'todos' && !document.hidden && !document.querySelector('dialog[open]');
+  lastMinute = minute;
+  if (lastDay === dayKey()) {
+    if (refreshTimes && key && !$('todos').contains(document.activeElement)) render();
+    return;
+  }
+  if (weekDay === lastDay) weekDay = dayKey();
+  lastDay = dayKey();
+  if (key) render();
+}
+setInterval(refreshDay, 30000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshDay(); });
+document.addEventListener('keydown', event => {
+  if (event.isComposing || event.keyCode === 229 || !key || !$('editor').hidden || !$('settings-panel').hidden || !$('category-panel').hidden || document.querySelector('dialog[open]')) return;
+  if (event.target.closest('input,textarea,[contenteditable]') || selectMode || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.key === '/') { event.preventDefault(); $('search').focus(); }
+  if (event.key.toLowerCase() === 'q') {
+    event.preventDefault();
+    if ($('capture').hidden) setTab('memos');
+    $('memo-input').focus();
+  }
+});
+try {
+  await bootstrap();
+} catch (error) {
+  // Never present an empty workspace or create another key after a failed read.
+  key = server = token = null;
+  $('setup').hidden = $('app').hidden = true;
+  $('load-failure').hidden = false;
+  $('load-retry').onclick = () => location.reload();
+  console.error('Failed to open local notebook', error.name);
+}

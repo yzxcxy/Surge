@@ -2,24 +2,24 @@
 
 本手册供 Orca 的 Surge 发布 Bot 使用。只有所有者明确要求“发布 / 部署 / 发版”时才执行发布动作；不要自动重发已经存在的版本。
 
+## 发布范围
+
+只要求更新已有飞牛时，使用[飞牛更新手册](fnos.md)中的 `npm run nas:deploy` 和 `npm run nas:status`，无需另发 Android、Git 标签或 GitHub Release。完整版本发布再执行下列步骤。所有者已授权 SSH 更新的实例使用同一条更新命令，不重复执行离线脚本。
+
 ## 项目与路径
 
-- 仓库：`/Users/fqc/project/Surge`
-- Android 签名密钥：`~/.local/share/surge/signing/android-test-v1.p12`
-- 签名口令文件：`~/.local/share/surge/signing/android-test-passphrase`（只读取，不打印、不写入日志）
-- Obsidian 库插件目录：`/Users/fqc/Documents/ob/my/.obsidian/plugins/surge-sync/`
-- 发布产物 NFS：`/Volumes/nfs/resources/Surge`
-- NAS：`FQCAdmin@nas.tensorai.top`，端口 `9999`，私钥 `~/.ssh/id_ed25519`
-- NAS 上的发布目录：`/fs/1000/nfs/resources/Surge`
+- 仓库使用当前 Git 工作区。
+- Android 签名文件使用机主的本地受保护目录，见下方命令。不得输出口令。
+- Obsidian 路径由机主在本机指定为 `SURGE_PLUGIN_DIR`，只同步已确认的插件目录。
+- 离线包目标使用 `scripts/package-release.mjs` 中的默认共享目录，或用 `--dest` 指定已挂载的目录。
 
 ## 1. 发布前检查与版本
 
 1. 进入仓库，检查 `git status --short`、`git log --oneline -5`、`git fetch origin --tags`。不要把无关未提交改动混入发布。
 2. 运行测试与插件检查：
    ```sh
-   cd /Users/fqc/project/Surge
    npm test
-   cd obsidian && npx tsc --noEmit && npm test && npm run build
+   cd obsidian && ./node_modules/.bin/tsc --noEmit && npm test && npm run build
    ```
 3. 版本必须同时更新：
    - `web/updates.mjs` 的 `APP_VERSION`
@@ -32,7 +32,6 @@
 已配置 `gh` 登录。构建签名 APK：
 
 ```sh
-cd /Users/fqc/project/Surge
 export JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home
 export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
 export PATH="$JAVA_HOME/bin:$PATH"
@@ -40,9 +39,8 @@ BT="$ANDROID_HOME/build-tools/35.0.0"
 VERSION="$(sed -n "s/export const APP_VERSION = '\([^']*\)'.*/\1/p" web/updates.mjs)"
 npm run android:sync
 (cd android && ./gradlew assembleRelease --no-daemon)
-PASS="$(cat ~/.local/share/surge/signing/android-test-passphrase)"
 "$BT/zipalign" -f -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk "dist/surge-aligned-v$VERSION.apk"
-"$BT/apksigner" sign --ks ~/.local/share/surge/signing/android-test-v1.p12 --ks-type PKCS12 --ks-key-alias surge-android --ks-pass "pass:$PASS" --key-pass "pass:$PASS" --out "dist/surge-android-v$VERSION.apk" "dist/surge-aligned-v$VERSION.apk"
+"$BT/apksigner" sign --ks ~/.local/share/surge/signing/android-test-v1.p12 --ks-type PKCS12 --ks-key-alias surge-android --ks-pass "file:$HOME/.local/share/surge/signing/android-test-passphrase" --out "dist/surge-android-v$VERSION.apk" "dist/surge-aligned-v$VERSION.apk"
 "$BT/zipalign" -c 4 "dist/surge-android-v$VERSION.apk"
 "$JAVA_HOME/bin/java" -jar "$BT/lib/apksigner.jar" verify --verbose --print-certs "dist/surge-android-v$VERSION.apk"
 "$BT/aapt2" dump badging "dist/surge-android-v$VERSION.apk" | grep -E "^package"
@@ -55,7 +53,6 @@ shasum -a 256 web/app.mjs
 发布 GitHub Release：
 
 ```sh
-cd /Users/fqc/project/Surge
 shasum -a 256 "dist/surge-android-v$VERSION.apk"
 gh release create "v$VERSION" "dist/surge-android-v$VERSION.apk" --title "Surge $VERSION" --notes-file /tmp/surge-release-notes.md
 ```
@@ -70,14 +67,13 @@ gh release create "v$VERSION" "dist/surge-android-v$VERSION.apk" --title "Surge 
 - `obsidian/manifest.json`
 - `obsidian/styles.css`
 
-只有内容不同才覆盖 `/Users/fqc/Documents/ob/my/.obsidian/plugins/surge-sync/` 中对应文件；**绝不修改或删除 `data.json`**，也不要改动库里的其他笔记或 Git 状态。同步后用 `shasum -a 256` 对比确认。若没有变化，报告“Obsidian 插件无变动”。
+只有内容不同才覆盖 `$SURGE_PLUGIN_DIR/` 中对应文件；**绝不修改或删除 `data.json`**，也不要改动库里的其他笔记或 Git 状态。同步后用 `shasum -a 256` 对比确认。若没有变化，报告“Obsidian 插件无变动”。
 
 ## 4. Docker 镜像打包到 NFS
 
 需要先启动 Docker Desktop 并确认 `docker info` 可用；若不可用先执行 `open -a Docker` 并等待其就绪。镜像版本按日期 `YYYY.MM.DD`（同一天已有产物会自动使用 `YYYY.MM.DD-HHMM`）。
 
 ```sh
-cd /Users/fqc/project/Surge
 node scripts/package-release.mjs
 ```
 
@@ -90,22 +86,9 @@ node scripts/package-release.mjs
 
 不要覆盖已经存在的版本产物；脚本会拒绝并提示换版本。
 
-## 5. 通知所有者更新飞牛上的 Surge 服务
+## 5. 飞牛上线验证
 
-升级脚本需要输入 sudo 密码，**发布 Bot 不执行 SSH 升级命令**。Bot 在打包并核对 `/Volumes/nfs/resources/Surge` 中的升级脚本后必须停止，并在最终报告中直接给出由所有者手动执行的命令：
-
-```sh
-ssh -p 9999 -i ~/.ssh/id_ed25519 FQCAdmin@nas.tensorai.top \
-  'sudo python3 /fs/1000/nfs/resources/Surge/surge-upgrade-<version>.py'
-```
-
-也可以让所有者在飞牛终端执行：
-
-```sh
-sudo python3 /fs/1000/nfs/resources/Surge/surge-upgrade-<version>.py
-```
-
-脚本会自动备份 `/data` 到 `surge-backups/`，升级完成后检查 `curl -fsS http://127.0.0.1:8787/api/health`。不要索取、保存或猜测 sudo 密码，也不要修改 NAS 的 sudo 或 docker 权限。
+已获所有者明确授权时，通过[SSH 自动更新](fnos.md)交付测试通过的 Web 和服务端文件。核对线上回执、数据挂载、备份、服务端健康及实际返回的静态资源。遇到停写阶段异常立即检查状态，遵循手册中的恢复保护。未经授权时只提供产物。禁止索取或记录密码、私钥与同步令牌。
 
 ## 6. 发布结果
 
@@ -115,5 +98,5 @@ sudo python3 /fs/1000/nfs/resources/Surge/surge-upgrade-<version>.py
 - Android versionCode / versionName；
 - Obsidian 三个文件是否同步及哈希；
 - Docker 镜像版本、NFS 中的 tar / 升级脚本 / SHA256SUMS 路径；
-- 明确提醒所有者在飞牛上手动执行升级命令（给出可直接复制的完整命令），等待所有者执行；
+- 飞牛上线状态、备份位置和验证结果。
 - 若某一步失败，说明在哪一步停止、未完成什么。

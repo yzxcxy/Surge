@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="surge_launch">#e6effb</color>
+    <color name="surge_bottom">#faf5ef</color>
+    <bool name="surge_light_system_bars">true</bool>
+</resources>

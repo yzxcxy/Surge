@@ -1,7 +1,7 @@
 import { resetPassphrase } from './rekey.mjs';
 import { initializePreferences, locale, setLanguage, setTheme, t } from './preferences.mjs';
 import { bytesToUrl, decryptValue, deriveKey, downloadBlob, encryptValue, exchange, fetchInfo, historyForNote, emptyNote, materialize, planUploads, reencryptOps, uploadBlob, urlToBytes } from './core.mjs';
-import { allBlobs, allOps, getBlob, readSyncBatch, openDb, putBlobs, readVault, commitOps, replaceVault } from './db.mjs';
+import { allBlobs, allOps, getBlob, getMeta, readSyncBatch, openDb, putBlobs, readVault, commitOps, replaceVault } from './db.mjs';
 import { fileEntry, filePayload, transferEntries, initImageViewer, photoCovers } from './attachments.mjs';
 import { attachmentNode, bookmarkRange, insertMediaBlocks, tableNode, renderInlineMarkdown, renderMarkdown, serializeMarkdown, compactTablePreview } from './rich-editor.mjs';
 import { APP_VERSION, DEFAULT_REPOSITORY, compareVersions, latestRelease } from './updates.mjs';
@@ -17,7 +17,7 @@ import { mindmapLayout } from './mindmap-layout.mjs';
 import { createFocusTimer } from './focus.mjs';
 import { initImportReview } from './ai-review.mjs';
 import { initIcons, icon, el, button, userText, createPager, initPreviewStatus } from './ui.mjs';
-import { renderLinks, renderMemos, renderPlans, renderEmpty, noMatches, sourceLabel, inInbox } from './workspace.mjs';
+import { renderLinks, renderMemos, renderPlans, renderEmpty, noMatches, sourceLabel, inInbox, levelOptions } from './workspace.mjs';
 
 initIcons();
 const $ = id => document.getElementById(id);
@@ -38,9 +38,10 @@ const covers = photoCovers(async id => {
 let notes = new Map(), current = null, draftId = null, view = 'all', tab = 'notes', query = '';
 let syncing = false, syncQueued = false, connecting = false, syncTimer, writeQueue = Promise.resolve();
 let memoDraft, draftConflict = false, postingMemo = false;
-let memoFilter = 'all', planFilter = 'all', weekDay = dayKey(), links = new Map();
+let memoFilter = 'all', planFilter = 'today', calendarMode = '', calendarDay = dayKey(), links = new Map();
 let todoSource = null, todoSourceId = '', todoOriginal = null, memoOriginal = null;
 let aiUndo, undoCipher;
+let macDesktop;
 let lastDay = dayKey(), lastMinute = Math.floor(Date.now() / 60000);
 let folderDialogMode = 'create', renameFrom = '', folderAssignId = null;
 let categorySelectMode = false, selectedCategories = new Set();
@@ -176,7 +177,8 @@ function viewName() {
   return view === 'all' ? '笔记' : view === 'pinned' ? '置顶' : view === 'trash' ? '回收站' : view === 'archived' ? '归档' : view === '__uncategorized__' ? '未分类' : view;
 }
 function matchesQuery(note) {
-  return !query || (note.title + '\n' + note.body).toLowerCase().includes(query);
+  return !query || (note.title + '\n' + note.body).toLowerCase().includes(query) ||
+    (noteKind(note) === 'todo' && planOf(note).location.toLowerCase().includes(query));
 }
 function activeNotes() {
   const members = view === 'archived' && archiveGroups.get(archiveFolder)?.members;
@@ -329,8 +331,15 @@ function openSource(source) {
   else openEditor(source.id);
 }
 function setPlanFilter(filter) {
-  planFilter = filter;
+  if (filter === 'week' || filter === 'month') {
+    calendarMode = calendarMode === filter ? '' : filter;
+  } else {
+    planFilter = filter;
+    calendarMode = '';
+    if (filter === 'today') calendarDay = dayKey();
+  }
   render();
+  $('filters').querySelector('[data-filter="' + filter + '"]')?.focus({ preventScroll:true });
 }
 function clearSearch() {
   query = $('search').value = '';
@@ -354,7 +363,7 @@ function updateNavigation() {
     brief.replaceChildren();
     if (due || overdue) {
       const text = english ? due + ' today' : '今天 ' + due + ' 项待办';
-      const agenda = button(text, () => { planFilter = 'today'; setTab('todos'); }, 'brief-link', 'calendar');
+      const agenda = button(text, () => setTab('todos'), 'brief-link', 'calendar');
       if (overdue) agenda.append(el('span', 'late', english ? overdue + ' overdue' : overdue + ' 项逾期'));
       brief.append(agenda);
     }
@@ -376,11 +385,12 @@ function updateNavigation() {
     const labels = { notes:'全部笔记', memos:'随笔', todos:'待办' };
     matches.replaceChildren();
     for (const [target, count] of Object.entries(counts)) {
-      const scoped = view !== 'all' || (tab === 'memos' && memoFilter !== 'all') || (tab === 'todos' && planFilter !== 'all');
+      const scoped = view !== 'all' || (tab === 'memos' && memoFilter !== 'all') || (tab === 'todos' && (calendarMode || planFilter !== 'all'));
       if (!count || (target === tab && !scoped)) continue;
       const link = button(t(labels[target]) + ' ' + count, () => {
         const value = $('search').value;
         planFilter = memoFilter = 'all';
+        calendarMode = '';
         navigate(target, 'all', value);
       }, 'result-link', 'search');
       matches.append(link);
@@ -528,7 +538,7 @@ function render() {
   $('layout-toggle').setAttribute('aria-pressed', String(layout === 'grid'));
   $('layout-toggle').hidden = tab === 'todos' || tab === 'memos';
   $('sync-now').hidden = !server;
-  const appendCards = pageCards(JSON.stringify([tab, view, archiveFolder, query, memoFilter, planFilter, weekDay]), t('加载更多'));
+  const appendCards = pageCards(JSON.stringify([tab, view, archiveFolder, query, memoFilter, calendarMode || planFilter, calendarDay]), t('加载更多'));
   covers.reset();
   $('notes').replaceChildren();
   if (tab === 'notes') appendCards($('notes'), 'notes', list, note => {
@@ -622,8 +632,8 @@ function render() {
   if (tab === 'todos') {
     renderPlans(list, {
       appendCards,
-      filter: planFilter, selectedDay: weekDay, query, clear: clearSearch, create: createForTab, expanded: todoExpanded, doneOpen: completedTodosOpen,
-      assign: assignUnscheduled, setFilter: setPlanFilter, selectDay: day => { weekDay = day; render(); },
+      filter: calendarMode || planFilter, selectedDay: calendarDay, query, clear: clearSearch, create: createForTab, expanded: todoExpanded, doneOpen: completedTodosOpen,
+      assign: assignUnscheduled, setFilter: setPlanFilter, selectDay: day => { calendarDay = day; render(); },
       expand: id => { todoExpanded.has(id) ? todoExpanded.delete(id) : todoExpanded.add(id); render(); },
       toggleDone: () => { completedTodosOpen = !completedTodosOpen; render(); },
       check: toggleTasks, openTask: openTodoEditor, schedule: openSchedule, source: availableSource, openSource, reminder: todoReminderText
@@ -845,7 +855,14 @@ function navigate(toTab, toView, search = '') {
   fitCapture();
 }
 function setView(next) { navigate('notes', next); }
-function setTab(next) { navigate(next, 'all'); }
+function setTab(next, filter = 'today') {
+  if (next === 'todos') {
+    planFilter = filter;
+    calendarMode = '';
+    calendarDay = dayKey();
+  }
+  navigate(next, 'all');
+}
 function exitSelection() {
   selectMode = false;
   selectedNotes.clear();
@@ -957,7 +974,10 @@ async function writeChanges(changes, options) {
       }
     }
   }
-  if (purge || [...batch.next.values()].some(note => noteKind(note) === 'todo')) queueReminderSync();
+  if (purge || [...batch.next.values()].some(note => noteKind(note) === 'todo')) {
+    queueReminderSync();
+    if (!options.fromCalendar) macDesktop?.changed();
+  }
   if (!editing || 'kind' in changes[0].fields || !updateEditorCard(editing)) render();
   scheduleSync();
   return batch.next;
@@ -1234,19 +1254,33 @@ function syncTodoEditorLayout() {
   title.hidden = $('todo-edit-items').children.length < 2 && (!title.value.trim() || title.value.trim() === first);
   $('todo-dialog').classList.toggle('checklist', !title.hidden);
 }
-function dayOptions(node, field, value) {
-  field.value = value || '';
+function dayOptions(node, field, time, plan) {
+  field.value = plan.day;
+  time.value = plan.time;
+  const clear = time.parentElement.querySelector('.time-clear');
   const days = [['', '不指定'], [dayKey(), '今天'], [shiftDay(dayKey(), 1), '明天']];
   const refresh = () => {
     for (const item of node.children) item.setAttribute('aria-pressed', String(item.dataset.day === field.value));
+    time.disabled = !field.value;
+    if (time.disabled && !field.validity.badInput) time.value = '';
+    clear.hidden = time.disabled || (!time.value && !time.validity.badInput);
   };
   node.replaceChildren(...days.map(([day, label]) => {
     const choice = button(t(label), () => { field.value = day; refresh(); });
     choice.dataset.day = day;
     return choice;
   }));
-  field.oninput = refresh;
+  clear.onclick = () => { time.value = ''; refresh(); time.focus(); };
+  field.oninput = time.oninput = refresh;
   refresh();
+}
+function validSchedule(day, time) {
+  // WebKit can report an invalid empty time after reusing a previously filled
+  // picker even when validity.valid is true. Only report real input errors.
+  for (const field of [day, time]) {
+    if (!field.validity.valid) { field.reportValidity(); return false; }
+  }
+  return !day.value || validDay(day.value);
 }
 function undoTask(note, saved, fields, message) {
   const reverse = note ? Object.fromEntries(Object.keys(fields).map(name => [name, note[name]])) : { deleted: true, updatedAt: Date.now() };
@@ -1276,33 +1310,44 @@ function openSchedule(note) {
   const plan = planOf(note);
   $('schedule-title').textContent = note.title;
   $('schedule-error').textContent = '';
-  dayOptions($('schedule-options'), $('schedule-date'), plan.day);
-  $('schedule-hint').textContent = t(note.reminderAt ? '不指定计划日时，按提醒日期显示。改期不会更改提醒。' : '计划日仅用于安排，不会发送通知。');
+  dayOptions($('schedule-options'), $('schedule-date'), $('schedule-time'), plan);
+  $('schedule-hint').textContent = t(note.reminderAt ? '不指定计划日时，按提醒日期显示。改期不会更改提醒。' : '计划时间不会发送通知，需要时可单独设置提醒。');
   const submit = $('schedule-save');
   submit.onclick = async () => {
     const day = $('schedule-date').value;
-    if (!$('schedule-date').validity.valid || (day && !validDay(day))) return $('schedule-date').reportValidity();
-    if (plan.day === day) return $('schedule-dialog').close();
+    const time = $('schedule-time').value;
+    if (!validSchedule($('schedule-date'), $('schedule-time'))) return;
+    if (plan.day === day && plan.time === time) return $('schedule-dialog').close();
     submit.disabled = true;
     try {
-      const fields = { background: planValue(note, { day }), updatedAt: Date.now() };
+      const fields = { background: planValue(note, { day, time }), updatedAt: Date.now() };
       const result = await saveFields(note.id, fields, { expected: new Map([[note.id, note.stamps]]) });
       $('schedule-dialog').close();
-      undoTask(note, result.get(note.id), fields, '计划日已更新');
+      undoTask(note, result.get(note.id), fields, '安排已更新');
     } catch (error) { $('schedule-error').textContent = failureText(error); }
     finally { submit.disabled = false; }
   };
   $('schedule-dialog').showModal();
 }
 $('schedule-cancel').onclick = () => $('schedule-dialog').close();
+function reminderInput(when) {
+  return when ? new Date(when - new Date(when).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
+}
 function taskEditorState() {
   const items = [...$('todo-edit-items').children].map(row => ({
     done: row.querySelector('input[type=checkbox]').checked,
     text: row.querySelector('input[type=text]').value.trim()
   })).filter(item => item.text);
+  const reminder = $('todo-reminder').value;
+  // Keep the original instant (including seconds and DST offset) when only
+  // the plan changed. The reminder picker itself has minute precision.
+  const prior = todoOriginal?.reminderAt || 0;
   return {
     items, sourceId:todoSourceId, title: $('todo-title').hidden ? '' : $('todo-title').value.trim(), day: $('todo-day').value,
-    reminderAt: $('todo-reminder').value ? new Date($('todo-reminder').value).getTime() : 0,
+    time: $('todo-time').value, location: $('todo-location').value.trim(),
+    importance: $('todo-importance').querySelector(':checked').value,
+    urgency: $('todo-urgency').querySelector(':checked').value,
+    reminderAt: reminder === reminderInput(prior) ? prior : reminder ? new Date(reminder).getTime() : 0,
     reminderRule: todoReminderRule, reminderLunar: todoReminderLunar
   };
 }
@@ -1374,10 +1419,15 @@ function openTodoEditor(id = null, source = null, selection = '') {
       update();
     };
   }
-  const defaultDay = tab !== 'todos' || note ? '' : planFilter === 'today' ? dayKey() : planFilter === 'week' ? weekDay : '';
-  dayOptions($('day-options'), $('todo-day'), plan.day || defaultDay);
-  const when = note?.reminderAt || 0;
-  $('todo-reminder').value = when ? new Date(when - new Date(when).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
+  if (!note) {
+    plan.day = tab === 'todos' && calendarMode ? calendarDay :
+      tab === 'todos' && planFilter === 'unscheduled' ? '' : dayKey();
+  }
+  dayOptions($('day-options'), $('todo-day'), $('todo-time'), plan);
+  $('todo-location').value = plan.location;
+  levelOptions($('todo-importance'), plan.importance);
+  levelOptions($('todo-urgency'), plan.urgency);
+  $('todo-reminder').value = reminderInput(note?.reminderAt);
   todoReminderRule = note?.reminderRule || 'none';
   todoReminderLunar = !!note?.reminderLunar;
   updateTodoDateText();
@@ -1400,6 +1450,7 @@ function updateTodoDateText() {
   $('todo-date-text').textContent = value ? todoReminderText(new Date(value).getTime(), todoReminderRule, todoReminderLunar) : t('设置提醒');
 }
 function localNotifications() {
+  if (macDesktop?.notifications) return macDesktop.notifications;
   const capacitor = window.Capacitor;
   if (!capacitor?.isNativePlatform?.()) return null;
   if (capacitor.Plugins?.LocalNotifications) return capacitor.Plugins.LocalNotifications;
@@ -1409,7 +1460,7 @@ function localNotifications() {
 }
 async function requestExactAlarmIfNeeded() {
   const plugin = localNotifications();
-  if (!plugin || exactAlarmSettingRequested) return;
+  if (!plugin?.checkExactNotificationSetting || exactAlarmSettingRequested) return;
   try {
     if ((await plugin.checkExactNotificationSetting()).exact_alarm !== 'granted') {
       exactAlarmSettingRequested = true;
@@ -1434,9 +1485,11 @@ async function ensureNotificationPermission() {
 async function reconcileTodoNotifications() {
   const plugin = localNotifications();
   if (!plugin || !key || (await plugin.checkPermissions()).display !== 'granted') return;
-  const pending = (await plugin.getPending()).notifications || [];
-  const previous = pending.filter(notification => notification.extra?.surgeTodoId);
-  if (previous.length) await plugin.cancel({ notifications: previous.map(notification => ({ id: notification.id })) });
+  if (!plugin.replace) {
+    const pending = (await plugin.getPending()).notifications || [];
+    const previous = pending.filter(notification => notification.extra?.surgeTodoId);
+    if (previous.length) await plugin.cancel({ notifications: previous.map(notification => ({ id: notification.id })) });
+  }
   // Build notification text once per task. Only its title is shown on the
   // lock screen, alongside time and progress. Keep source and step text private.
   const upcoming = [...notes.values()].flatMap(note => {
@@ -1463,14 +1516,21 @@ async function reconcileTodoNotifications() {
       autoCancel: true, extra: { surgeTodoId: note.id }
     };
   });
+  if (plugin.replace) return plugin.replace(notifications);
   for (let index = 0; index < notifications.length; index += 50) await plugin.schedule({ notifications: notifications.slice(index, index + 50) });
+}
+function dispatchReminders() {
+  clearTimeout(notificationSyncTimer);
+  notificationSyncTimer = null;
+  notificationSync = notificationSync.catch(() => {}).then(reconcileTodoNotifications).catch(error => {
+    console.warn('待办通知调度失败', error);
+    if (macDesktop) toast(locale() === 'en' ? 'Cannot schedule reminders. Check notification settings.' : '无法安排待办提醒，请检查通知设置。');
+  });
 }
 function queueReminderSync() {
   if (!localNotifications()) return;
   clearTimeout(notificationSyncTimer);
-  notificationSyncTimer = setTimeout(() => {
-    notificationSync = notificationSync.catch(() => {}).then(reconcileTodoNotifications).catch(error => console.warn('待办通知调度失败', error));
-  }, 400);
+  notificationSyncTimer = setTimeout(dispatchReminders, 400);
 }
 function renderReminderCalendar() {
   const year = reminderMonth.getFullYear(), month = reminderMonth.getMonth();
@@ -1500,7 +1560,10 @@ function renderReminderCalendar() {
 function openReminderDialog() {
   const value = $('todo-reminder').value;
   const later = $('todo-day').value;
-  const selected = value ? new Date(value) : later && later > dayKey() ? new Date(later + 'T09:00:00') : new Date(Date.now() + 10 * 60000);
+  const time = $('todo-time').value;
+  const planned = later && time && new Date(later + 'T' + time);
+  const selected = value ? new Date(value) : planned > Date.now() ? planned :
+    later && later > dayKey() ? new Date(later + 'T09:00:00') : new Date(Date.now() + 10 * 60000);
   selected.setSeconds(0, 0);
   reminderSelectedDate = new Date(selected.getFullYear(), selected.getMonth(), selected.getDate());
   reminderMonth = new Date(selected.getFullYear(), selected.getMonth(), 1);
@@ -1572,7 +1635,6 @@ function setupEntries() {
     navigate(action) {
       query = $('search').value = '';
       if (action === 'today') {
-        planFilter = 'today';
         setTab('todos');
       } else {
         memoFilter = action === 'inbox' ? 'inbox' : 'all';
@@ -1863,6 +1925,7 @@ async function sync(forReset=false) {
         clock = Math.max(clock, nextState.maxClock, revision || 0);
         render();
         queueReminderSync();
+        macDesktop?.changed();
         if (current && !retryEdits.has(current) && !attachmentSaves.size && !$('editor').hidden &&
           !$('editor').contains(document.activeElement) && !document.querySelector('dialog[open]')) openEditor(current);
       }
@@ -1976,6 +2039,46 @@ async function activateVault(snapshot) {
   } else queueReminderSync();
   if (server && token) sync(); else status('仅本机');
   setupEntries();
+  if (location.protocol === 'surgenotes:' && window.webkit?.messageHandlers?.surgeMac) {
+    try {
+      // Bundled only by the Mac app. No Web/Android calendar permissions.
+      const { installDesktop } = await import('surgenotes://localhost/desktop.mjs');
+      macDesktop = await installDesktop({
+        sync, showSettings, setTab, setPlanFilter, createForTab, openTodoEditor, queueReminderSync,
+        transaction: calendarTransaction,
+        async prepareToQuit() {
+          if (current && !await editorReady(current)) return false;
+          await writeQueue;
+          if (notificationSyncTimer) dispatchReminders();
+          await notificationSync;
+          if (resetting || connecting || draftConflict || retryEdits.size || pendingInsertions.size) return false;
+          if ($('todo-dialog').open && JSON.stringify(taskEditorState()) !== initialTaskState) return false;
+          return !document.querySelector('dialog[open]:not(#todo-dialog)');
+        }
+      });
+      queueReminderSync();
+    } catch (error) {
+      console.error('Mac integration unavailable', error.name);
+      toast('Mac 功能未能启动，请重新打开应用');
+    }
+  }
+}
+
+// Keep the calendar index local and encrypted. Incoming tasks and their
+// EventKit IDs must commit together or a retry could duplicate the import.
+function calendarTransaction(plan) {
+  return enqueueWrite(async () => {
+    if (!key || connecting || resetting || $('todo-dialog').open || $('schedule-dialog').open) throw staleWrite();
+    const previous = await getMeta(db, 'macCalendar');
+    const state = previous === undefined ? null : await decryptValue(key, previous);
+    const { changes, next } = await plan(notes, state);
+    if (!changes.length && JSON.stringify(state) === JSON.stringify(next)) return;
+    const meta = { macCalendar:await encryptValue(key, next) };
+    const expectedMeta = { macCalendar:previous };
+    if (!changes.length) return commitOps(db, [], { ...vaultGuard(), meta, expectedMeta });
+    const expected = new Map(changes.map(({ id }) => [id, notes.get(id)?.stamps]));
+    return writeChanges(changes, { expected, meta, expectedMeta, fromCalendar:true });
+  });
 }
 async function bootstrap() {
   db = await openDb();
@@ -1983,7 +2086,7 @@ async function bootstrap() {
   localStorage.setItem('surge-glass-default-v2', '1');
   const snapshot = await readVault(db);
   if (!snapshot.deviceKey) {
-    if (snapshot.ops.length || snapshot.memoDraft || snapshot.aiUndo || snapshot.folders || (snapshot.salt && syncConfigured())) { showLegacy(); return; }
+    if (snapshot.ops.length || snapshot.memoDraft || snapshot.aiUndo || snapshot.macCalendar || snapshot.folders || (snapshot.salt && syncConfigured())) { showLegacy(); return; }
     const deviceKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
     try {
       await commitOps(db, [], { expectedMeta: { deviceKey: undefined }, meta: { deviceKey } });
@@ -3933,9 +4036,9 @@ const importReview = initImportReview({
   },
   navigate(target) {
     if (!$('editor').hidden || selectMode || !$('settings-panel').hidden || !$('category-panel').hidden) return;
-    planFilter = memoFilter = 'all';
+    memoFilter = 'all';
     query = $('search').value = '';
-    setTab(target);
+    setTab(target, 'all');
   }
 });
 function openPreference(kind) {
@@ -4034,6 +4137,7 @@ window.surgeHandleBack = () => {
     return true;
   }
   if (query) { clearSearch(); return true; }
+  if (tab === 'todos' && calendarMode) { setPlanFilter(calendarMode); return true; }
   if (tab !== 'notes') { setTab('notes'); return true; }
   if (archiveFolder) { setView('archived'); return true; }
   if (view === 'trash' || view === 'archived') { setView('all'); return true; }
@@ -4103,14 +4207,15 @@ async function saveTask(action) {
   const original = todoOriginal;
   const creating = !editingTodoId;
   const id = editingTodoId || crypto.randomUUID();
-  const controls = $('todo-dialog').querySelectorAll('input,button');
+  const controls = $('todo-dialog').querySelectorAll('input:enabled,button:enabled');
   const dirty = JSON.stringify(state) !== initialTaskState;
+  const edits = action === 'save' || (dirty && action === 'archive');
+  if (edits && !validSchedule($('todo-day'), $('todo-time'))) return;
   if (action === 'save' && !creating && !dirty) return $('todo-dialog').close();
-  if ((!state.items.length && action === 'save') || (action === 'archive' && dirty && !state.items.length)) {
+  if (edits && !state.items.length) {
     $('todo-error').textContent = t('请填写至少一项待办');
     return;
   }
-  if (action === 'save' && (!$('todo-day').validity.valid || (state.day && !validDay(state.day)))) return $('todo-day').reportValidity();
   if (action === 'delete' && !confirm(t('将这条待办移至回收站？'))) return;
   const expected = new Map();
   if (original) expected.set(id, original.stamps);
@@ -4124,7 +4229,6 @@ async function saveTask(action) {
     }
     const checklist = state.items.length > 1 || (state.title && state.title !== state.items[0]?.text);
     const title = checklist ? (state.title || t('待办清单')) : state.items[0]?.text;
-    const edits = action === 'save' || (dirty && action === 'archive');
     const fields = edits ? taskFields(original, { ...state, title }) : {};
     if (action === 'archive') fields.archived = !original.archived;
     if (action === 'delete' || action === 'restore') fields.deleted = action === 'delete';
@@ -4136,9 +4240,15 @@ async function saveTask(action) {
     if (creating && tab === 'todos') {
       const saved = result.get(id);
       if (query) query = $('search').value = '';
-      if ((planFilter === 'done') !== todoDone(saved) || (planFilter === 'week' && plannedDay(saved) !== weekDay) ||
-          (planFilter === 'unscheduled' && plannedDay(saved)) || (planFilter === 'today' && plannedDay(saved) !== dayKey())) planFilter = 'all';
-      if (todoDone(saved)) completedTodosOpen = true;
+      const done = todoDone(saved);
+      const day = done ? dayKey(planOf(saved).completedAt) : plannedDay(saved);
+      if (calendarMode && day) calendarDay = day;
+      else if (calendarMode || (planFilter === 'done' && !done) || (planFilter === 'unscheduled' && day) ||
+               (planFilter === 'today' && (!day || day > dayKey()))) {
+        calendarMode = '';
+        planFilter = !day ? 'unscheduled' : day === dayKey() ? 'today' : 'all';
+      }
+      if (done) completedTodosOpen = true;
     }
     render();
     const message = action === 'delete' ? '已移至回收站' : action === 'restore' ? '已恢复' : action === 'archive' ?
@@ -5164,10 +5274,10 @@ function refreshDay() {
   const refreshTimes = minute !== lastMinute && tab === 'todos' && !document.hidden && !document.querySelector('dialog[open]');
   lastMinute = minute;
   if (lastDay === dayKey()) {
-    if (refreshTimes && key && !$('todos').contains(document.activeElement)) render();
+    if (refreshTimes && key && !document.activeElement?.closest('#todos, #week, #filters')) render();
     return;
   }
-  if (weekDay === lastDay) weekDay = dayKey();
+  if (calendarDay === lastDay) calendarDay = dayKey();
   lastDay = dayKey();
   if (key) render();
 }
@@ -5176,6 +5286,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 document.addEventListener('keydown', event => {
   if (event.isComposing || event.keyCode === 229 || !key || !$('editor').hidden || !$('settings-panel').hidden || !$('category-panel').hidden || document.querySelector('dialog[open]')) return;
   if (event.target.closest('input,textarea,[contenteditable]') || selectMode || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.key === 'Escape' && tab === 'todos' && calendarMode) { event.preventDefault(); setPlanFilter(calendarMode); }
   if (event.key === '/') { event.preventDefault(); $('search').focus(); }
   if (event.key.toLowerCase() === 'q') {
     event.preventDefault();

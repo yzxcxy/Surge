@@ -220,6 +220,7 @@ export async function testPaging(page) {
   await page.locator('#app').waitFor();
   for (const [tab,card] of [['notes','.note-card'],['memos','.memo-card'],['todos','.todo-card']]) {
     if (tab !== 'notes') await page.click('.sidebar [data-tab=' + tab + ']');
+    if (tab === 'todos') await page.click('[data-filter=all]');
     const locator = page.locator(card);
     assert.ok(await locator.count() > 0 && await locator.count() < count);
     assert.ok((await page.textContent('#count')).startsWith(String(count)));

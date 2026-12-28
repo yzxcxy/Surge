@@ -43,7 +43,7 @@ export async function readExistingLibrary() {
 // tab must not pair the old operation log or key with the next vault's salt.
 export async function readVault(db) {
   const tx = db.transaction(['ops', 'meta']);
-  const names = ['deviceKey','salt','actor','clock','cursor','folders','memoDraft','aiUndo','generation','check'];
+  const names = ['deviceKey','salt','actor','clock','cursor','folders','memoDraft','aiUndo','macCalendar','generation','check'];
   const requests = [tx.objectStore('ops').getAll(), ...names.map(name => tx.objectStore('meta').get(name))];
   const [ops, ...values] = await Promise.all(requests.map(requestResult));
   return { ops, ...Object.fromEntries(names.map((name, i) => [name, values[i]])) };

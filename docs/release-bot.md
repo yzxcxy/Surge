@@ -24,6 +24,7 @@
 3. 版本必须同时更新：
    - `web/updates.mjs` 的 `APP_VERSION`
    - `android/app/build.gradle` 的 `versionCode`（每次发布加 1）和 `versionName`
+   - `macos/Info.plist` 的 `CFBundleShortVersionString` 和 `CFBundleVersion`，分别与版本名和版本号对齐
 4. 不要复用已经发布过的 Git 标签或 Android 版本号。若目标版本已存在，提升 patch 版本。`v1.8.0` 曾在小米 14 上以 versionCode 15 安装过，因此后续使用了 `v1.8.1` / versionCode 16。
 5. 提交并推送 `main`，创建对应标签（如 `v1.8.2`），等待 GitHub Actions 的 `Verify Surge` 通过。
 
@@ -50,12 +51,21 @@ shasum -a 256 web/app.mjs
 
 签名证书 SHA-256 应为 `9acac77ddfd6bc6e545744b9eeb612a3c0b1a3700d0eea7f3baf80f968ff2345`，与旧版保持一致。
 
-发布 GitHub Release：
+同时发布 Mac 预览版时，在 Mac 上执行[构建与验证](macos.md#构建与验证)，解压并复查两种架构的签名。没有 Developer ID 和 Apple 公证时，文件名与发布说明须标明预览版，说明系统可能阻止打开。不要打包测试目录或本机存储。
 
 ```sh
-shasum -a 256 "dist/surge-android-v$VERSION.apk"
-gh release create "v$VERSION" "dist/surge-android-v$VERSION.apk" --title "Surge $VERSION" --notes-file /tmp/surge-release-notes.md
+npm run test:mac && npm run mac:build
+MAC_ZIP="surge-macos-v$VERSION-universal-preview.zip"
+cp "dist/macos/Surge Notes.zip" "dist/$MAC_ZIP"
+CHECK_DIR=$(mktemp -d)
+ditto -x -k "dist/$MAC_ZIP" "$CHECK_DIR"
+codesign --verify --strict --deep --all-architectures "$CHECK_DIR/Surge Notes.app"
+xcrun lipo -archs "$CHECK_DIR/Surge Notes.app/Contents/MacOS/SurgeNotes"
+(cd dist && shasum -a 256 "$MAC_ZIP" "surge-android-v$VERSION.apk" > "SHA256SUMS-v$VERSION.txt")
+gh release create "v$VERSION" "dist/surge-android-v$VERSION.apk" "dist/$MAC_ZIP" "dist/SHA256SUMS-v$VERSION.txt" --verify-tag --draft --title "Surge $VERSION" --notes-file /tmp/surge-release-notes.md
 ```
+
+核对草稿的版本、附件名和 SHA-256，确认标签的检查通过后运行 `gh release edit "v$VERSION" --draft=false --latest`。只发布 Android 时省略 Mac 的相关步骤、附件与校验项。
 
 发布后确认 `gh release view "v$VERSION"` 的资产名为 `surge-android-v$VERSION.apk`，并等待 `Update release manifest` 工作流把 `release.json` 更新到该版本。
 

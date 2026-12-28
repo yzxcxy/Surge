@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { makeOp, materialize, reencryptOps } from '../web/core.mjs';
+import { taskFields } from '../web/changes.mjs';
 import { insertThinoMemo } from '../obsidian/thino.mjs';
 import {
   backgroundColor, dayKey, groupTodos, memoFiled, memoFileValue, noteKind,
-  plannedDay, planOf, planValue, shiftDay, todoBody, todoDone, todoIsChecklist,
+  plannedDay, planOf, planValue, shiftDay, shiftMonth, monthSchedule, weekSchedule, todoBody, todoDone, todoIsChecklist,
   todoItems, validDay, suggestTask, taskLines, withoutAttachments
 } from '../web/planner.mjs';
 
 const task = (id, fields = {}) => ({ id, kind: 'todo', title: id, body: '- [ ] ' + id, ...fields });
 const at = (day, hour = 0) => new Date(2026, 11, day, hour).getTime();
 const now = at(26, 15);
+const noDetails = { time: '', location: '', importance: '', urgency: '' };
 const ids = list => list.map(note => note.id);
 const newKey = () => crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 
@@ -77,7 +79,7 @@ test('instants follow device timezone but chosen dates survive travel and DST', 
 });
 
 test('a metadata edit preserves the color, source and unknown fields without changing the original', () => {
-  const empty = { day: '', sourceId: '', completedAt: 0 };
+  const empty = { ...noDetails, day: '', sourceId: '', completedAt: 0 };
   const old = Object.freeze(task('旧记录', { background: 'sage' }));
   assert.deepEqual(planOf(old), empty);
   assert.equal(backgroundColor(old), 'sage');
@@ -91,7 +93,7 @@ test('a metadata edit preserves the color, source and unknown fields without cha
   assert.deepEqual(updated.other, { tag: 'new' });
   assert.equal(updated.plan.effort, 25);
   assert.equal(updated.plan.version, 2);
-  assert.deepEqual(planOf({ background: updated }), { day: '2026-12-27', sourceId: 'memo-1', completedAt: now });
+  assert.deepEqual(planOf({ background: updated }), { ...noDetails, day: '2026-12-27', sourceId: 'memo-1', completedAt: now });
   assert.equal(future.plan.day, '2026-12-26');
   assert.deepEqual(planOf({ background: planValue({ background: updated }, empty) }), empty);
   assert.deepEqual(planOf({ background: { plan: { day: '2026-02-31', sourceId: [], completedAt: Infinity } } }), empty);
@@ -185,7 +187,7 @@ test('encrypted concurrent edits converge after reordering, duplication and re-e
   const right = await materialize([...ops].reverse().concat(ops[3]), key);
   assert.deepEqual(left, right);
   const note = left.notes.get(id);
-  assert.deepEqual(planOf(note), { day: '2026-12-26', sourceId, completedAt: now });
+  assert.deepEqual(planOf(note), { ...noDetails, day: '2026-12-26', sourceId, completedAt: now });
   assert.equal(backgroundColor(note), 'sky');
   assert.equal(note.title, '电话');
   assert.deepEqual(ids(groupTodos(left.notes.values(), now).done), [id]);
@@ -205,4 +207,95 @@ test('task suggestions leave a shared URL in the source and honor a selected pas
   assert.equal(withoutAttachments('正文\n![照片](surge-blob:' + crypto.randomUUID() + ')'),'正文');
   assert.deepEqual(taskLines('☑ 出发\n- [x] 到达\n- [ ] 回家\n3.14 公里\n2026.12.27').map(({text,done})=>[text,done]),
     [['出发',true],['到达',true],['回家',false],['3.14 公里',false],['2026.12.27',false]]);
+});
+
+test('month grids start on Monday and move across short months, leap years and year boundaries', () => {
+  assert.equal(shiftMonth('2027-01-31', 1), '2027-02-28');
+  assert.equal(shiftMonth('2028-03-31', -1), '2028-02-29');
+  assert.equal(shiftMonth('2026-12-31', 1), '2027-01-31');
+  assert.equal(shiftMonth('0001-01-01', -1), '');
+  assert.equal(shiftMonth('9999-12-31', 1), '');
+  assert.equal(shiftMonth('2027-02-29', 1), '');
+  assert.equal(shiftMonth('2026-09-01', 0.5), '');
+  for (const [day, start, end, size] of [
+    ['2021-02-14', '2021-02-01', '2021-02-28', 28],
+    ['2028-02-29', '2028-01-31', '2028-03-05', 35],
+    ['2027-01-31', '2026-12-28', '2027-01-31', 35],
+    ['2026-11-04', '2026-10-26', '2026-12-06', 42]
+  ]) {
+    const grid = monthSchedule([], day);
+    assert.deepEqual([grid.start, grid.end, grid.days.length], [start, end, size]);
+    assert.ok(grid.days.includes(day));
+    assert.equal(new Set(grid.days).size, size);
+  }
+  assert.throws(() => monthSchedule([], '2026-02-29'), TypeError);
+});
+
+test('month and week agree on repeated reminders, explicit plans and actual completion days', () => {
+  const anchor = (day, time = '09:00') => new Date(day + 'T' + time).getTime();
+  const repeat = (id, day, rule, fields) => task(id, { reminderAt: anchor(day), reminderRule: rule, ...fields });
+  const tasks = [
+    repeat('每天', '2026-12-20', 'daily'),
+    repeat('每周五', '2026-12-25', 'weekly'),
+    repeat('每月末', '2026-10-31', 'monthly'),
+    repeat('元旦', '2025-01-01', 'yearly'),
+    repeat('只安排一次', '2026-12-28', 'daily', { background:planValue(null, { day:'2027-01-07' }) }),
+    repeat('已完成', '2026-12-29', 'weekly', { body:'- [x] 完成', background:planValue(null, { completedAt:anchor('2027-01-08') }) }),
+    repeat('已归档', '2026-12-28', 'daily', { archived:true }),
+    task('边界', { reminderAt:anchor('2027-01-31','23:59') }),
+    task('下个月', { reminderAt:anchor('2027-02-01','00:00') }),
+    task('未安排')
+  ];
+  const month = monthSchedule(tasks, '2027-01-13');
+  const dates = Object.fromEntries(month.entries.map(row => [row.note.id, row.days]));
+  assert.equal(month.entries.length, 7);
+  assert.deepEqual(dates['每天'], month.days);
+  assert.deepEqual(dates['每周五'], ['2027-01-01','2027-01-08','2027-01-15','2027-01-22','2027-01-29']);
+  assert.deepEqual(dates['每月末'], ['2026-12-31','2027-01-31']);
+  assert.deepEqual(dates['元旦'], ['2027-01-01']);
+  assert.deepEqual(dates['只安排一次'], ['2027-01-07']);
+  assert.deepEqual(dates['已完成'], ['2027-01-08']);
+  assert.deepEqual(dates['边界'], ['2027-01-31']);
+  for (const key of month.days.filter((_, i) => i % 7 === 0)) {
+    const week = weekSchedule(tasks, key);
+    for (const day of week.days) {
+      const found = grid => grid.entries.filter(row => row.days.includes(day)).map(row => row.note.id).sort();
+      assert.deepEqual(found(week), found(month));
+    }
+  }
+});
+
+test('local plan details survive edits, completion, reopening and a date change without altering notifications', () => {
+  const details = { day:'2026-12-26', time:'00:00', importance:'medium', urgency:'high', location:'南楼 301', sourceId:'note' };
+  const items = [{ text:'开会', done:false }];
+  const fields = taskFields(null, { ...details, location:' 南楼 301 ', items, title:'开会' }, now);
+  assert.ok(!('reminderAt' in fields));
+  const saved = task('开会', { ...fields, stamps:{ kind:{} }, reminderAt:at(26,12) });
+  assert.deepEqual(planOf(saved), { ...details, completedAt:0 });
+  assert.deepEqual(taskFields(saved, { ...details, items, title:'开会' }), {});
+  const finished = { ...saved, ...taskFields(saved, { items:[{text:'开会',done:true}] }, now) };
+  assert.deepEqual(planOf(finished), { ...details, completedAt:now });
+  const reopened = { ...finished, ...taskFields(finished, { items, day:'2026-12-27' }) };
+  assert.deepEqual(planOf(reopened), { ...details, day:'2026-12-27', completedAt:0 });
+  assert.equal(reopened.reminderAt, saved.reminderAt);
+  assert.equal(planValue(reopened, { day:'' }).plan.time, '');
+  assert.equal(planValue(reopened, { time:'23:59' }).plan.time, '23:59');
+  for (const time of ['24:00','11:60','9:02','12:00:00','09:00Z',123]) {
+    assert.equal(planValue(reopened, { time }).plan.time, '');
+  }
+  const bad = planOf({ background:{ plan:{ time:'09:00', importance:4, urgency:'HIGH', location:{} } } });
+  assert.deepEqual(bad, { ...noDetails, day:'', completedAt:0, sourceId:'' });
+});
+
+test('agenda uses local plan time before same-day reminders and breaks ties by urgency then importance', () => {
+  const planned = (id, values = {}, reminderAt = 0) => task(id, { reminderAt, background:planValue(null, { day:'2026-12-26', ...values }) });
+  const list = [
+    planned('稍后', { time:'13:30' }, at(26,8)), planned('按提醒', {}, at(26,12)),
+    planned('高', { urgency:'high', importance:'high' }), planned('重要', { importance:'high' }),
+    planned('普通'), planned('紧急', { urgency:'high', importance:'low' }), planned('低', { urgency:'low' }),
+    planned('零点', { time:'00:00' })
+  ];
+  const order = ['零点','按提醒','稍后','高','紧急','重要','普通','低'];
+  assert.deepEqual(ids(groupTodos(list, now).today), order);
+  assert.deepEqual(ids(monthSchedule(list, '2026-12-26').entries.map(row => row.note)), order);
 });

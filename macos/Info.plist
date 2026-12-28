@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>org.surge.notes.mac</string>
+    <key>CFBundleName</key><string>Surge Notes</string>
+    <key>CFBundleDisplayName</key><string>Surge Notes</string>
+    <key>CFBundleExecutable</key><string>SurgeNotes</string>
+    <key>CFBundleIconFile</key><string>Surge.icns</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+    <key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleShortVersionString</key><string>1.11.0</string>
+    <key>CFBundleVersion</key><string>25</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>用于在专用的 Surge 日历和待办之间双向同步标题、日期、时间和地点。你可以随时暂停同步。</string>
+    <key>NSMicrophoneUsageDescription</key><string>在你选择录音后，将声音保存为笔记附件。</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>org.surge.notes.mac.task</string>
+        <key>CFBundleURLSchemes</key><array><string>surge-notes</string></array>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+    </dict></array>
+</dict>
+</plist>

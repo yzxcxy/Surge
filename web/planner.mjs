@@ -99,6 +99,19 @@ export function shiftDay(day, delta) {
   return date.getUTCFullYear() > 0 && date.getUTCFullYear() < 10000 ? date.toISOString().slice(0, 10) : '';
 }
 
+// Clamp to the destination's last day so January 31 cannot skip February.
+export function shiftMonth(day, delta) {
+  if (!validDay(day) || !Number.isInteger(delta)) return '';
+  const end = new Date(day + 'T00:00:00Z');
+  end.setUTCMonth(end.getUTCMonth() + delta + 1, 0);
+  if (!(end.getUTCFullYear() > 0 && end.getUTCFullYear() < 10000)) return '';
+  end.setUTCDate(Math.min(Number(day.slice(8)), end.getUTCDate()));
+  return end.toISOString().slice(0, 10);
+}
+
+// An unset rating is neutral. Explicitly low priorities follow it.
+const levels = ['low', '', 'medium', 'high'];
+const level = value => levels.includes(value) ? value : '';
 const record = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 const timestamp = value => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15 ? value : 0;
 
@@ -108,8 +121,14 @@ export function backgroundColor(note) {
 }
 
 function readPlan(plan) {
+  const day = validDay(plan.day) ? plan.day : '';
   return {
-    day: validDay(plan.day) ? plan.day : '',
+    day,
+    // A local wall time belongs to the plan date. Only reminderAt is an alarm.
+    time: day && typeof plan.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(plan.time) ? plan.time : '',
+    location: typeof plan.location === 'string' ? plan.location.trim() : '',
+    importance: level(plan.importance),
+    urgency: level(plan.urgency),
     sourceId: typeof plan.sourceId === 'string' ? plan.sourceId.trim() : '',
     completedAt: timestamp(plan.completedAt)
   };
@@ -146,11 +165,12 @@ export function memoFileValue(note, filed) {
 // Lunar recurrence walks the Chinese calendar. Reuse the result on rerenders
 // without retaining removed notes or mutating the caller's data.
 const lunarSchedule = new WeakMap();
+const repeats = rule => ['daily', 'weekly', 'monthly', 'yearly'].includes(rule);
 
 export function reminderForDay(note, now) {
   const when = timestamp(note.reminderAt);
   const rule = note.reminderRule;
-  if (!when || !['daily', 'weekly', 'monthly', 'yearly'].includes(rule)) return when;
+  if (!when || !repeats(rule)) return when;
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
   if (when >= start.getTime()) return when;
@@ -172,41 +192,85 @@ export function plannedDay(note, now = Date.now()) {
   return when ? dayKey(when) : '';
 }
 
-// A week is anchored on Monday even when opened from Friday. Compute the
-// first occurrence in that week, then show each daily reminder on its day.
-// These are views of the same task, never new copies or new alarms.
-export function weekSchedule(list, day) {
+// Use full Monday–Sunday rows for both calendars, including adjacent months.
+// Arithmetic stays on civil days even across DST and year boundaries.
+function calendarDays(day, month) {
   if (!validDay(day)) throw new TypeError('Invalid calendar day');
-  const weekday = new Date(day + 'T00:00:00Z').getUTCDay();
-  const start = shiftDay(day, -((weekday + 6) % 7));
-  const days = Array.from({length:7}, (_,n) => shiftDay(start,n)).filter(Boolean);
+  const first = month ? day.slice(0, 8) + '01' : day;
+  const date = new Date(first + 'T00:00:00Z');
+  const offset = (date.getUTCDay() + 6) % 7;
+  date.setUTCMonth(date.getUTCMonth() + 1, 0);
+  const size = month ? Math.ceil((offset + date.getUTCDate()) / 7) * 7 : 7;
+  return Array.from({ length: size }, (_, i) => shiftDay(first, i - offset)).filter(Boolean);
+}
+
+// Each task has a single entry, even when a repeating alarm falls on several
+// days of the grid. An explicit plan date always overrides reminder dates.
+function calendarSchedule(list, days) {
+  const start = days[0];
   const end = days.at(-1);
   const reference = new Date(start + 'T12:00:00').getTime();
-  const {today,upcoming,done} = groupTodos(list,reference);
-  const entries = [];
-  for (const note of [...today,...upcoming]) {
-    const first = plannedDay(note,reference);
-    if (first > end) break;
-    const daily = !planOf(note).day && note.reminderRule === 'daily';
-    entries.push({note,days:daily ? days.filter(d => d >= first) : [first],completed:false});
+  const from = new Date(start + 'T00:00:00').getTime();
+  const until = new Date(end + 'T23:59:59.999').getTime();
+  const rows = [];
+  for (const note of list) {
+    if (!activeTask(note)) continue;
+    const plan = planOf(note);
+    const completed = todoDone(note);
+    if (completed || plan.day) {
+      if (completed && !plan.completedAt) continue;
+      const key = completed ? dayKey(plan.completedAt) : plan.day;
+      if (key < start || key > end) continue;
+      const when = !completed && !plan.time && note.reminderAt ? reminderForDay(note, new Date(key + 'T12:00:00')) : 0;
+      rows.push({ ...taskRow(note, key, plan, when), days: [key], completed });
+      continue;
+    }
+    if (!timestamp(note.reminderAt)) continue;
+    const rule = repeats(note.reminderRule) ? note.reminderRule : 'none';
+    const times = reminderOccurrences(note.reminderAt, rule, note.reminderLunar, from - 1000, days.length, until);
+    if (!times.length) continue;
+    const dates = times.map(dayKey);
+    rows.push({ ...taskRow(note, dates[0], plan, times[0]), days: dates, completed: false });
   }
-  for (const note of done) {
-    const {completedAt} = planOf(note);
-    const key = completedAt && dayKey(completedAt);
-    if (key && key >= start && key <= end) entries.push({note,days:[key],completed:true});
-  }
-  entries.sort((a,b) => a.days[0].localeCompare(b.days[0]));
-  return {start,end,days,reference,entries};
+  rows.sort(compareTasks);
+  const entries = rows.map(({ note, days, completed }) => ({ note, days, completed }));
+  return { start, end, days, reference, entries };
 }
+
+export function weekSchedule(list, day) {
+  return calendarSchedule(list, calendarDays(day, false));
+}
+
+export function monthSchedule(list, day) {
+  return calendarSchedule(list, calendarDays(day, true));
+}
+
+function activeTask(note) {
+  return !note.deleted && !note.purged && !note.archived && noteKind(note) === 'todo';
+}
+
+function taskRow(note, day, plan, when) {
+  const reminder = when && day === dayKey(when) ? new Date(when) : null;
+  const time = plan.time ? Number(plan.time.slice(0, 2)) * 60 + Number(plan.time.slice(3)) :
+    reminder ? reminder.getHours() * 60 + reminder.getMinutes() : 24 * 60;
+  return {
+    note, day, time, updated:timestamp(note.updatedAt),
+    urgency:levels.indexOf(plan.urgency), importance:levels.indexOf(plan.importance)
+  };
+}
+
+const recent = (a, b) => b.updated - a.updated || String(a.note.id).localeCompare(String(b.note.id));
+const compareTasks = (a, b) => a.day.localeCompare(b.day) || Number(!!a.completed) - Number(!!b.completed) || a.time - b.time ||
+  Number(!!b.note.pinned) - Number(!!a.note.pinned) || b.urgency - a.urgency || b.importance - a.importance || recent(a, b);
 
 export function groupTodos(list, now = Date.now()) {
   const today = dayKey(now);
   const groups = { overdue: [], today: [], upcoming: [], unscheduled: [], done: [] };
   for (const note of list) {
-    if (note.deleted || note.purged || note.archived || noteKind(note) !== 'todo') continue;
+    if (!activeTask(note)) continue;
     const plan = planOf(note);
-    const updated = timestamp(note.updatedAt);
     if (todoDone(note)) {
+      const updated = timestamp(note.updatedAt);
       groups.done.push({ note, completed: plan.completedAt || updated, updated });
       continue;
     }
@@ -214,15 +278,11 @@ export function groupTodos(list, now = Date.now()) {
     const reminderDay = when ? dayKey(when) : '';
     const day = plan.day || reminderDay;
     const section = !day ? 'unscheduled' : day < today ? 'overdue' : day === today ? 'today' : 'upcoming';
-    const time = when && day === reminderDay ? when : Number.MAX_SAFE_INTEGER;
-    groups[section].push({ note, day, time, updated });
+    groups[section].push(taskRow(note, day, plan, when));
   }
-  const recent = (a, b) => b.updated - a.updated || String(a.note.id).localeCompare(String(b.note.id));
-  const chronological = (a, b) => a.day.localeCompare(b.day) || a.time - b.time ||
-    Number(!!b.note.pinned) - Number(!!a.note.pinned) || recent(a, b);
   const completed = (a, b) => b.completed - a.completed || recent(a, b);
   for (const [name, rows] of Object.entries(groups)) {
-    groups[name] = rows.sort(name === 'done' ? completed : chronological).map(row => row.note);
+    groups[name] = rows.sort(name === 'done' ? completed : compareTasks).map(row => row.note);
   }
   return groups;
 }

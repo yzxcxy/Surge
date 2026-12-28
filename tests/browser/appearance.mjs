@@ -205,6 +205,8 @@ export async function testNativeLayout(page) {
   const week = page.locator('[data-filter=week]');
   const cell = await week.boundingBox();
   assert.ok(cell.width >= 30 && cell.x + cell.width <= 320, 'Week reachable without horizontal scroll in English');
+  const month = await page.locator('[data-filter=month]').boundingBox();
+  assert.ok(month.width >= 30 && month.x + month.width <= 320, 'Month reachable without horizontal scroll in English');
   await week.click();
   assert.equal(await page.locator('.week-day[aria-pressed=true]').count(),1);
   await checkSurfaces(page);

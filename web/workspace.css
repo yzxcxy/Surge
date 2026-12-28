@@ -213,6 +213,8 @@ body.glass .choice[aria-pressed=true], html[data-theme] body.glass .category-str
 .choice:focus-visible { outline-offset: -2px; }
 .choice[data-filter=week] { margin-left: auto; }
 .choice .glyph { width: 16px; }
+.calendar-toggle { color: var(--accent); }
+.calendar-toggle[aria-expanded=true] .glyph { stroke-width: 2.2; }
 .memo-view, .todo-list, .task-group { grid-template-columns: minmax(0, 1fr); }
 .memo-card { min-width: 0; border-radius: 21px; padding: 14px 21px 11px; }
 html[data-theme] .main .memo-card.pinned header button { color: var(--amber-ink); }
@@ -259,7 +261,16 @@ html.native-app .editor.keyboard-open :is(.more-menu, .background-strip) {
 .group-today h2 { color: var(--accent); }
 .todo-card { border-radius: 18px; padding: 10px 15px 10px 18px; min-width: 0; }
 .todo-card-head { gap: 13px; }
-.todo-card-title { color: var(--ink); min-width: 0; }
+.todo-card-title { color: var(--ink); min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.task-details { display: flex; align-items: center; gap: 5px 8px; flex-wrap: wrap; min-width: 0; font-size: 12px; color: var(--muted); }
+.task-level, .task-location { display: inline-flex; align-items: center; gap: 4px; }
+.task-level { max-width: 100%; overflow-wrap: anywhere; padding: 2px 6px; line-height: 1.5; border-radius: 6px; background: var(--tint); color: var(--accent); }
+.level-medium { color: var(--amber-ink); background: var(--warm-wash); }
+.level-high { color: var(--danger); background: var(--danger-bg); }
+.task-details .glyph { width: 14px; height: 14px; }
+.task-location { min-width: 0; max-width: 100%; }
+.task-location span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.task-planned { color: var(--muted); font-size: 12px; }
 .todo-card-title strong, .todo-card.simple .todo-card-title strong { font-size: 15px; font-weight: 550; line-height: 1.55; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
 .todo-card-title small, .todo-card.completed .todo-card-title { color: var(--muted); }
 .todo-card-title small .glyph { width: 14px; height: 14px; margin-right: 4px; }
@@ -283,6 +294,8 @@ html.native-app .editor.keyboard-open :is(.more-menu, .background-strip) {
 .todo-card-items input[type=checkbox] { width: 17px; height: 17px; }
 .task-date { border: 0; display: inline-flex; align-items: center; gap: 5px; flex: none; min-height: 33px; padding: 5px 10px; border-radius: 9px; font-size: 13px; color: var(--muted); background: var(--canvas); }
 .task-date .glyph { width: 15px; }
+.task-date:has(time) { flex-direction: column-reverse; gap: 1px; }
+.task-date time { font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .task-date.overdue { color: var(--danger); background: var(--danger-bg); }
 .task-date.today { color: var(--amber-ink); background: var(--warm-wash); }
 .task-date:hover { box-shadow: inset 0 0 0 1px currentColor; }
@@ -295,16 +308,28 @@ html.native-app .editor.keyboard-open :is(.more-menu, .background-strip) {
 .todo-completed-toggle h2 { margin: 0; color: inherit; }
 .week { padding: 16px 20px; border-radius: 20px; margin-bottom: 22px; }
 .week header { display: flex; align-items: center; gap: 6px; font-size: 15px; }
-.back-today { margin-left: auto; font-size: 13px; padding: 8px; border: 0; color: var(--accent); background: transparent; }
+.week header strong { margin-left: 4px; }
+.week header .icon-button:disabled { opacity: .45; }
+.week header .calendar-close { border-radius: 50%; background: var(--canvas); margin-left: 6px; }
+.back-today { margin-left: auto; font-size: 13px; padding: 8px; border: 0; border-radius: 9px; color: var(--accent); background: transparent; white-space: nowrap; }
+.back-today:hover { background: var(--tint); }
 .week-days { display: grid; grid-template-columns: repeat(7, minmax(0,1fr)); gap: 5px; margin-top: 8px; }
 .week-day { display: grid; justify-items: center; gap: 5px; color: var(--muted); border: 0; border-radius: 12px; background: transparent; font-size: 12px; padding: 8px 0; }
 .week-day strong { font-size: 18px; font-weight: 550; color: var(--ink); }
+.month-heading { color: var(--muted); text-align: center; font-size: 12px; padding: 3px 0; }
+.month .week-day { gap: 3px; padding: 6px 0 4px; border-radius: 10px; }
+.month .week-day strong { font-size: 15px; line-height: 1.4; font-variant-numeric: tabular-nums; }
+.month .outside-month strong { color: var(--muted); opacity: .62; font-weight: 400; }
+.week-day.today:not([aria-pressed=true]) { box-shadow: inset 0 0 0 1px var(--accent); }
 .week-day.today strong { color: var(--accent); font-weight: 700; }
 .week-day i { width: 4px; height: 4px; border-radius: 100%; }
 .week-day .has-tasks { background: var(--accent); }
 .week-day[aria-pressed=true] { color: var(--on-solid); background: var(--solid); }
 .week-day[aria-pressed=true] strong { color: var(--on-solid); }
 .week-day[aria-pressed=true] i.has-tasks { background: var(--on-solid); }
+.week:not([hidden]) ~ .empty { padding: 10px 0; }
+.week:not([hidden]) ~ .empty .empty-mark { display: none; }
+.week:not([hidden]) ~ .empty h2 { color: var(--muted); font-size: 15px; font-weight: 500; }
 
 /* Dialogs keep the save action in view above the soft keyboard. */
 html:has(dialog[open]) { overflow: hidden; }
@@ -325,17 +350,32 @@ html[data-theme] .todo-sheet { min-height: 0; padding: 0; background: var(--shee
 .todo-edit-insert { color: var(--muted); }
 .todo-edit-row:only-child .remove-step { display: none; }
 .todo-add-item { margin: 0 0 14px 26px; display: flex; align-items: center; gap: 9px; color: var(--accent); }
-.plan-fields { border-top: 1px solid var(--line); padding-top: 13px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 14px; }
-.plan-fields label, .todo-date-label { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); }
-.plan-fields .glyph { width: 17px; height: 17px; }
-.day-options { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; }
-.day-options button { padding: 6px 10px; background: var(--canvas); font-size: 13px; }
-#todo-day, #schedule-date { box-sizing: border-box; display: block; padding: 7px 10px; font-size: 14px; font-family: inherit; border: 1px solid var(--line); color: var(--ink); border-radius: 9px; background: var(--sheet); min-width: 133px; min-height: 38px; }
+.plan-fields { border-top: 1px solid var(--line); padding-top: 15px; display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; font-size: 14px; }
+.plan-datetime { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; font-size: 14px; }
+.plan-row { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 10px; align-items: center; }
+.plan-datetime label, .plan-row > :first-child, .todo-date-label { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); }
+.plan-fields .glyph, .plan-datetime .glyph { width: 17px; height: 17px; }
+.day-options { display: flex; gap: 6px; margin-bottom: 3px; }
+.day-options button { flex: 1; padding: 6px 10px; background: var(--canvas); font-size: 13px; }
+.plan-datetime input, #todo-location { box-sizing: border-box; display: block; padding: 7px 10px; font-size: 14px; font-family: inherit; border: 1px solid var(--line); color: var(--ink); border-radius: 9px; background: var(--sheet); min-width: 0; width: 100%; height: 40px; }
+.plan-clock { display: flex; align-items: center; min-width: 0; }
+.plan-clock input { flex: 1; }
+.plan-clock input:disabled { color: var(--muted); background: var(--canvas); }
+.time-clear { display: grid; place-items: center; border: 0; background: transparent; padding: 0; color: var(--muted); width: 32px; height: 38px; }
+.time-clear:hover { color: var(--danger); }
+#todo-location::placeholder { color: var(--muted); }
+.plan-level { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; padding: 3px; background: var(--canvas); border-radius: 11px; }
+.plan-level label { position: relative; cursor: pointer; }
+.plan-level input { position: absolute; opacity: 0; inset: 0; margin: 0; width: 100%; height: 100%; cursor: pointer; }
+.plan-level span { display: grid; place-items: center; min-height: 34px; border-radius: 8px; font-size: 13px; color: var(--muted); }
+.plan-level input:checked + span { background: var(--sheet); color: var(--ink); font-weight: 650; box-shadow: var(--shadow), inset 0 0 0 1px var(--line); }
+.plan-level input:focus-visible + span { outline: 2px solid var(--accent); }
+.plan-level input[value=low]:checked + span { background: var(--active); color: var(--accent); }
+.plan-level input[value=medium]:checked + span { background: var(--warm-wash); color: var(--amber-ink); }
+.plan-level input[value=high]:checked + span { background: var(--danger-bg); color: var(--danger); }
 .todo-date-label { width: 100%; margin-top: 4px; padding: 10px 0; border-radius: 0; background: transparent; font-size: 14px; }
 .todo-date-label:hover { color: var(--accent); }
-#schedule-dialog .day-options { width: 100%; margin-bottom: 10px; gap: 7px; }
-#schedule-dialog .day-options button { flex: 1; }
-#schedule-dialog input, #schedule-title { width: 100%; }
+#schedule-dialog .day-options { margin-top: 10px; }
 #schedule-title { overflow-wrap: anywhere; }
 #schedule-hint, .form-error { font-size: 13px; line-height: 1.65; color: var(--muted); }
 .form-error { color: var(--danger); margin-bottom: 0; }
@@ -399,8 +439,7 @@ html[data-theme=dark] #toast { border: 1px solid var(--accent); }
   .empty h2 { font-size: 17px; }
   .choice-row { gap: 2px; margin-bottom: 17px; }
   .choice { font-size: 13px; padding: 6px 9px; gap: 4px; }
-  .choice[data-filter=week] { margin-left: auto; }
-  .choice[data-filter=week] .glyph { width: 15px; }
+  .calendar-toggle .glyph { width: 15px; }
   .todo-card { padding: 9px 10px 9px 14px; }
   .todo-card-head { gap: 9px; }
   .task-date { font-size: 12px; padding: 6px 8px; }
@@ -410,6 +449,9 @@ html[data-theme=dark] #toast { border: 1px solid var(--accent); }
   .todo-progress { font-size: 12px; }
   .week { padding: 10px 10px 13px; }
   .week-days { gap: 2px; }
+  .week header { gap: 3px; }
+  .week header .icon-button { min-width: 34px; min-height: 34px; }
+  .week header .calendar-close { margin-left: 2px; }
   html[data-theme] #todo-dialog { margin: auto auto 9px; max-height: calc(100dvh - 20px); }
   html.native-app[data-theme]:not(.ime-visible) #todo-dialog { margin-bottom: max(9px, var(--bottom-bar)); }
   .todo-sheet header { padding: 16px 17px 7px; }
@@ -417,12 +459,13 @@ html[data-theme=dark] #toast { border: 1px solid var(--accent); }
   html.native-app .todo-sheet footer { padding-bottom: 12px; }
   .todo-scroll { padding: 0 17px 12px; }
   .todo-edit-row { gap: 7px; }
-  .plan-fields { column-gap: 5px; }
-  .plan-fields label { width: 100%; }
-  .day-options { margin-left: 0; margin-right: auto; gap: 3px; }
+  .plan-row { grid-template-columns: 88px minmax(0, 1fr); gap: 6px; }
+  .plan-datetime { gap: 5px 8px; }
+  .plan-datetime input { padding: 6px; }
+  .time-clear { width: 28px; }
+  .day-options { gap: 4px; }
   .day-options button { padding: 6px 9px; }
   .todo-date-label { padding-bottom: 5px; }
-  #todo-day { padding: 7px; font-size: 13px; min-width: 123px; }
   .todo-sheet footer .text-button { font-size: 13px; padding: 8px 4px; }
   html[data-theme] .tabbar, html[data-theme] body.glass .tabbar { justify-content: space-evenly; gap: 0; border-color: var(--line); background: var(--sheet); }
   html[data-theme] body.glass .tabbar { background: var(--frost); border-color: var(--rim); }
@@ -449,14 +492,39 @@ html[data-theme=dark] #toast { border: 1px solid var(--accent); }
   #breadcrumbs .glyph { display: none; }
 }
 
-@media (max-width: 440px) {
-  html[lang=en] .choice:has(.choice-short) .choice-label, html[lang=en] .choice[data-filter=week] .choice-label { display: none; }
+@media (max-width: 540px), (min-width: 801px) and (max-width: 900px) {
+  html[lang=en] .choice:has(.choice-short) .choice-label { display: none; }
   html[lang=en] .choice-short { display: inline; }
-  html[lang=en] .choice[data-filter=week] { min-width: 36px; }
+  [data-section=todos] .choice { min-height: 40px; padding-inline: 6px; }
+  .calendar-toggle .glyph { display: none; }
+  [data-section=todos] .choice small { max-width: 2.4em; overflow: hidden; text-overflow: ellipsis; }
+}
+@media (max-width: 540px) {
+  /* Stack the date and checklist progress so both leave room for task details. */
+  .todo-card.checklist:not(.completed) .todo-card-head {
+    display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; row-gap: 3px;
+  }
+  .todo-card.checklist:not(.completed) .todo-card-head > :is(input,.todo-card-title) { grid-row: 1 / 3; }
+  .todo-card.checklist .task-date { grid-column: 3; grid-row: 1; justify-self: end; align-self: end; }
+  .todo-card.checklist:not(.completed) .todo-expand { grid-column: 3; grid-row: 2; justify-self: end; align-self: start; }
+}
+@media (max-width: 400px) {
+  html[lang=en] [data-section=todos] .choice small { display: none; }
+  .plan-level { gap: 1px; }
+  .plan-level span { font-size: 12px; }
+  #schedule-dialog { width: calc(100vw - 20px); padding: 18px 16px; }
+  .plan-datetime input { padding-inline: 4px; font-size: 13px; }
+  .plan-row { font-size: 13px; }
 }
 @media (max-width: 365px) {
-  .choice[data-filter=week] .choice-label { display: none; }
-  .choice[data-filter=week] { min-width: 36px; }
+  [data-section=todos] .choice small { display: none; }
+  [data-section=todos] .choice { padding-inline: 5px; min-width: 39px; }
+  .plan-row { grid-template-columns: 81px minmax(0, 1fr); }
+  html[lang=en] .plan-row { grid-template-columns: 88px minmax(0, 1fr); font-size: 12px; }
+  .plan-row > :first-child { gap: 4px; }
+  .plan-datetime input { font-size: 12px; }
+  .time-clear { width: 24px; }
+  html[lang=en] .plan-level span { font-size: 11px; }
 }
 @media (min-width: 356px) and (max-width: 520px) {
   .note-grid:not(.list) .note-card { padding: 15px 14px; }
@@ -706,7 +774,7 @@ html.ime-visible #share-text { height: clamp(72px, calc(var(--visible-height) - 
   .capture-line:has(#memo-plan:not([hidden])) { grid-template-columns: minmax(0, 1fr); }
   .week header { gap: 2px; }
   .back-today { font-size: 12px; padding: 7px 4px; }
-  .week header strong { font-size: 13px; }
+  .week header strong { font-size: 12px; margin-left: 1px; white-space: nowrap; }
   .chooser > footer button { padding: 9px 7px; font-size: 13px; }
 }
 

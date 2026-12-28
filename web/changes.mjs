@@ -23,7 +23,8 @@ export async function prepareChanges(notes, changes, key, actor, clock) {
   return { next, ops, clock };
 }
 
-export function taskFields(note, { items, title, day, sourceId, reminderAt, reminderRule, reminderLunar }, now = Date.now()) {
+export function taskFields(note, state, now = Date.now()) {
+  const { items, title, reminderAt, reminderRule, reminderLunar } = state;
   const fields = {};
   if (!note || !note.stamps?.kind) fields.kind = 'todo';
   const old = note || emptyNote('');
@@ -31,8 +32,9 @@ export function taskFields(note, { items, title, day, sourceId, reminderAt, remi
   const body = todoBody(items);
   const done = items.length > 0 && items.every(item => item.done);
   const patch = {};
-  if (day !== undefined && day !== plan.day) patch.day = day;
-  if (sourceId !== undefined && sourceId !== plan.sourceId) patch.sourceId = sourceId;
+  for (const name of ['day', 'time', 'location', 'importance', 'urgency', 'sourceId']) {
+    if (state[name] !== undefined && state[name] !== plan[name]) patch[name] = state[name];
+  }
   if (done !== todoDone(old)) patch.completedAt = done ? now : 0;
   if (Object.keys(patch).length) fields.background = planValue(old, patch);
   for (const [name, value] of Object.entries({ title, body, reminderAt, reminderRule, reminderLunar })) {
@@ -59,7 +61,7 @@ export function indexLinks(notes) {
 // the vault key and verify it has not changed before replacing the snapshot.
 export async function reencryptLocalState(db, oldKey, newKey) {
   const before = {}, after = {};
-  for (const name of ['memoDraft', 'aiUndo', 'folders']) {
+  for (const name of ['memoDraft', 'aiUndo', 'folders', 'macCalendar']) {
     before[name] = await getMeta(db, name);
     if (before[name] !== undefined) after[name] = await encryptValue(newKey, await decryptValue(oldKey, before[name]));
   }

@@ -1,4 +1,4 @@
-const CACHE = 'surge-v46';
+const CACHE = 'surge-v49';
 const ASSETS = [
   '/', '/index.html', '/style.css', '/workspace.css', '/icon-192.png', '/icon-512.png',
   '/manifest.webmanifest', '/app.mjs', '/preferences.mjs', '/core.mjs', '/rekey.mjs',

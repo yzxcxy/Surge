@@ -82,6 +82,11 @@ export async function testSync(page, peer, { base, token }) {
   await page.locator('#day-options button').last().click();
   const day = await page.inputValue('#todo-day');
   assert.match(day, /^\d{4}-\d\d-\d\d$/);
+  const place = '青禾书店二层活动室';
+  await page.fill('#todo-location', place);
+  await page.fill('#todo-time', '15:45');
+  await page.click('#todo-importance [value=high]');
+  await page.click('#todo-urgency [value=low]');
   await page.click('#todo-done');
   await card.locator('.related-task', { hasText:manual }).waitFor();
   await page.fill('#memo-input', draft);
@@ -112,7 +117,7 @@ export async function testSync(page, peer, { base, token }) {
   const uploaded = await remote();
   assert.deepEqual(uploaded.map(op => op.id).sort(), migrated.ids);
   const payload = JSON.stringify(uploaded);
-  assert.ok([draft, original.split('\n')[0], manual, checked, idea, referenced, migrated.draft, migrated.undo].every(value => !payload.includes(value)), 'Private metadata or plaintext reached the service');
+  assert.ok([draft, original.split('\n')[0], manual, place, checked, idea, referenced, migrated.draft, migrated.undo].every(value => !payload.includes(value)), 'Private metadata or plaintext reached the service');
 
   await connect(peer);
   const replay = await snapshot(peer);
@@ -124,6 +129,10 @@ export async function testSync(page, peer, { base, token }) {
   assert.equal(await source(peer).locator('.related-task').count(), 3);
   await source(peer).locator('.related-task', { hasText:manual }).click();
   assert.equal(await peer.inputValue('#todo-day'), day);
+  assert.equal(await peer.inputValue('#todo-time'), '15:45');
+  assert.equal(await peer.inputValue('#todo-location'), place);
+  assert.equal(await peer.inputValue('#todo-importance :checked'), 'high');
+  assert.equal(await peer.inputValue('#todo-urgency :checked'), 'low');
   assert.equal(await peer.inputValue('#todo-reminder'), '');
   await peer.click('#todo-close');
 
@@ -134,6 +143,7 @@ export async function testSync(page, peer, { base, token }) {
   await peer.click('#todo-done');
   await shared(peer).locator('.related-task', { hasText:followUp }).waitFor();
   await tab(peer, 'todos');
+  await peer.click('[data-filter=all]');
   await task(peer, manual).locator('.task-source').click();
   assert.equal(await peer.inputValue('#memo-edit-text'), original);
   await peer.click('#memo-edit-cancel');
@@ -145,6 +155,8 @@ export async function testSync(page, peer, { base, token }) {
   await sync(peer);
   await sync(page);
   await tab(page, 'todos');
+  await page.click('[data-filter=all]');
+  assert.equal(await task(page, manual).locator('.task-location').textContent(), place);
   await task(page, manual).locator('.todo-progress', { hasText:'1/2' }).waitFor();
   await page.click('#filters [data-filter="done"]');
   assert.ok(await task(page, checked).locator('.todo-card-head input').isChecked());

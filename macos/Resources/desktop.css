@@ -1,0 +1,35 @@
+/* Desktop sidebar and native Calendar controls share the planner palette. */
+:root { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+html[data-theme] .sidebar { padding-block: 21px 12px; }
+.logo { margin-bottom: 26px; }
+.logo img { width: 35px; height: 35px; }
+.logo b { font-size: 23px; }
+html[data-theme] .sidebar .nav, html[data-theme] .sidebar .folder-item, .mac-calendar-link {
+  padding: 10px 12px; border-radius: 11px; font-size: 14px; line-height: 21px;
+}
+.logo, .sidebar, .hero-actions, .filters, .week, .settings-panel header { -webkit-user-select: none; user-select: none; }
+.sidebar .library { padding-bottom: 12px; }
+.mac-calendar-link { display: flex; align-items: center; background: none; border: 0; gap: 12px; text-align: left; color: var(--ink); }
+.mac-calendar-link:hover { background: var(--tint); }
+.mac-calendar-link > svg { width: 19px; height: 19px; color: var(--muted); }
+.mac-calendar-link small { margin-left: auto; font-size: 11px; font-weight: 550; color: var(--accent); }
+.mac-calendar-link.attention small { padding: 0 7px; border-radius: 8px; color: var(--danger); background: var(--danger-bg); }
+.mac-services { scroll-margin-block: 12px; }
+#mac-calendar[open] .summary-chevron { transform: rotate(90deg); }
+#mac-calendar .mac-status { margin-left: auto; }
+.mac-notifications { width: 100%; padding: 0; background: none; border: 0; border-top: 1px solid var(--line); text-align: left; }
+.mac-notifications .mac-status { color: var(--accent); font-size: 13px; }
+#mac-calendar .mac-body { border-top: 1px solid var(--line); padding: 13px 0 3px; }
+#mac-calendar .mac-body p { font-size: 13px; line-height: 1.55; margin: 0 0 9px; overflow-wrap: anywhere; }
+#mac-calendar .mac-detail, #mac-calendar label { color: var(--muted); }
+#mac-calendar label { margin: 0 0 8px; }
+#mac-account { width: 100%; display: block; border: 1px solid var(--line); background: var(--sheet); border-radius: 9px; color: var(--ink); padding: 9px; margin-top: 7px; }
+#mac-calendar .mac-account-label { line-height: 1.7; font-size: 15px; overflow-wrap: anywhere; }
+.mac-body > .quiet-action { width: 100%; }
+.mac-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px; margin: 5px -6px; }
+#mac-calendar .quiet-action { font-size: 13px; min-height: 32px; padding: 5px 7px; }
+.mac-review { padding: 12px 14px 5px; background: var(--tint); border-radius: 12px; }
+.mac-review strong { display: block; margin-bottom: 7px; font-size: 14px; }
+.mac-body .mac-danger { color: var(--danger); }
+html[lang=en] .sidebar .mac-calendar-link { gap: 8px; }
+html[lang=en] .sidebar .mac-calendar-link span { font-size: 13px; }

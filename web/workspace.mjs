@@ -1,12 +1,24 @@
 import { t, locale } from './preferences.mjs';
 import { el, icon, button, userText } from './ui.mjs';
-import { dayKey, shiftDay, groupTodos, weekSchedule, reminderForDay, todoDone, todoItems, todoIsChecklist, noteKind, planOf, plannedDay, memoFiled, withoutAttachments } from './planner.mjs';
+import { dayKey, shiftDay, shiftMonth, groupTodos, weekSchedule, monthSchedule, reminderForDay, todoDone, todoItems, todoIsChecklist, noteKind, planOf, plannedDay, memoFiled, withoutAttachments } from './planner.mjs';
 
 const $ = id => document.getElementById(id);
 const en = () => locale() === 'en';
 const date = day => new Date(day + 'T12:00:00');
 const formatDay = (day, options) => new Intl.DateTimeFormat(locale(), options).format(date(day));
-const weekday = day => formatDay(day, { weekday: 'short' });
+const levelLabels = { '':'未设', low:'低', medium:'中', high:'高' };
+export function levelOptions(node, selected) {
+  node.replaceChildren(...Object.entries(levelLabels).map(([value, label]) => {
+    const option = el('label');
+    const radio = el('input');
+    radio.type = 'radio';
+    radio.name = node.id;
+    radio.value = value;
+    radio.checked = selected === value;
+    option.append(radio, el('span', '', t(label)));
+    return option;
+  }));
+}
 export function dayLabel(day) {
   const today = dayKey();
   if (!day) return t('未安排');
@@ -22,7 +34,8 @@ export function sourceLabel(source) {
 export function renderLinks(node, list, openTask) {
   node.hidden = !list?.length;
   node.replaceChildren(...(list || []).map(task => {
-    const label = task.archived ? t('已归档') : todoDone(task) ? t('已完成') : dayLabel(plannedDay(task));
+    const label = task.archived ? t('已归档') : todoDone(task) ? t('已完成') :
+      [dayLabel(plannedDay(task)), planOf(task).time].filter(Boolean).join(' ');
     const link = button('', () => openTask(task.id), 'related-task', todoDone(task) ? 'check' : 'link');
     link.append(userText(task.title), el('small', '', label));
     return link;
@@ -54,6 +67,12 @@ function filters(options, value, change) {
     if (count !== undefined) choice.append(el('small', '', count));
     choice.setAttribute('aria-pressed', String(id === value));
     choice.setAttribute('aria-label', t(label) + (count === undefined ? '' : ' ' + count));
+    if (id === 'week' || id === 'month') {
+      choice.classList.add('calendar-toggle');
+      choice.setAttribute('aria-controls', 'week');
+      choice.setAttribute('aria-expanded', String(id === value));
+      choice.title = t(id === value ? '收起日历' : label);
+    }
     return choice;
   }));
   const row = $('filters');
@@ -106,34 +125,90 @@ export function renderMemos(list, ui) {
     else renderEmpty('还没有随笔', '先记下想法，之后再决定是否安排成待办。', 'memo');
   }
 }
-function renderWeek(day, schedule, select) {
+function renderCalendar(day, schedule, { filter, selectDay, setFilter }) {
   const today = dayKey();
-  const {days,start:first} = schedule;
-  const week = $('week');
+  const month = filter === 'month';
+  const calendar = $('week');
+  calendar.classList.toggle('month', month);
+  calendar.setAttribute('aria-label', t(month ? '月历' : '周历'));
   const header = el('header');
-  const last = days.at(-1);
-  const range = first.slice(0, 7) === last.slice(0, 7)
-    ? formatDay(first, { year: 'numeric', month: 'long' })
-    : [first, last].map(key => formatDay(key, { month: 'short', day: 'numeric' })).join(' – ');
-  header.append(el('strong', '', range),
-    button(t('回到今天'), () => select(today), 'back-today'),
-    button(t('上一周'), () => select(shiftDay(day, -7)), 'icon-button', 'prev', true),
-    button(t('下一周'), () => select(shiftDay(day, 7)), 'icon-button', 'next', true));
+  const crossesMonth = !month && schedule.start.slice(0, 7) !== schedule.end.slice(0, 7);
+  const range = crossesMonth
+    ? [schedule.start, schedule.end].map(key => formatDay(key, { month:'short', day:'numeric' })).join('–')
+    : formatDay(day, { year:'numeric', month:'long' });
+  const title = el('strong', '', range);
+  title.setAttribute('aria-live', 'polite');
+  const choose = (key, focus = '[aria-pressed=true]') => {
+    if (!key) return;
+    selectDay(key);
+    calendar.querySelector(focus)?.focus({ preventScroll:true });
+  };
+  const move = delta => month ? shiftMonth(day, delta) : shiftDay(day, delta * 7);
+  function arrow(delta, label, name) {
+    const next = move(delta);
+    const control = button(t(label), () => choose(next, '.calendar-' + name), 'icon-button calendar-' + name, name, true);
+    control.disabled = !next;
+    return control;
+  }
+  header.append(title,
+    button(t('回到今天'), () => choose(today, '.back-today'), 'back-today'),
+    arrow(-1, month ? '上个月' : '上一周', 'prev'),
+    arrow(1, month ? '下个月' : '下一周', 'next'),
+    button(t('收起日历'), () => setFilter(filter), 'icon-button calendar-close', 'close', true));
   const row = el('div', 'week-days');
+  if (month) {
+    for (const label of ['一','二','三','四','五','六','日']) row.append(el('span', 'month-heading', t(label)));
+  }
   const counts = new Map();
   for (const entry of schedule.entries) {
     if (!entry.completed) for (const key of entry.days) counts.set(key, (counts.get(key) || 0) + 1);
   }
-  for (const key of days) {
-    const choice = button('', () => select(key), 'week-day' + (key === today ? ' today' : ''));
+  const weekdays = new Intl.DateTimeFormat(locale(), { weekday:'short' });
+  for (const key of schedule.days) {
+    const choice = button('', () => choose(key), 'week-day');
+    choice.classList.toggle('outside-month', month && key.slice(0, 7) !== day.slice(0, 7));
     choice.dataset.day = key;
+    choice.tabIndex = key === day ? 0 : -1;
+    if (key === today) {
+      choice.classList.add('today');
+      choice.setAttribute('aria-current', 'date');
+    }
     const count = counts.get(key) || 0;
+    const weekday = weekdays.format(date(key));
     choice.setAttribute('aria-pressed', String(key === day));
-    choice.setAttribute('aria-label', key + ' · ' + count + ' ' + t('未完成'));
-    choice.append(el('span', '', key === today ? t('今天') : weekday(key)), el('strong', '', date(key).getDate()), el('i', count ? 'has-tasks' : ''));
+    choice.setAttribute('aria-label', key + ' ' + weekday + ' · ' + count + ' ' + t('未完成'));
+    if (!month) choice.append(el('span', '', key === today ? t('今天') : weekday));
+    choice.append(el('strong', '', Number(key.slice(8))), el('i', count ? 'has-tasks' : ''));
     row.append(choice);
   }
-  week.replaceChildren(header, row);
+  row.onkeydown = event => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const steps = { ArrowLeft:-1, ArrowRight:1, ArrowUp:-7, ArrowDown:7 };
+    if (Object.hasOwn(steps, event.key)) choose(shiftDay(day, steps[event.key]));
+    else if (event.key === 'PageUp' || event.key === 'PageDown') choose(move(event.key === 'PageUp' ? -1 : 1));
+    else return;
+    event.preventDefault();
+    calendar.querySelector('.week-day[aria-pressed=true]')?.scrollIntoView({ block:'nearest' });
+  };
+  calendar.replaceChildren(header, row);
+}
+
+function taskDetails(plan) {
+  const details = el('span', 'task-details');
+  for (const [value, label, glyph] of [[plan.importance, '重要性', 'flag'], [plan.urgency, '紧急度', 'bolt']]) {
+    if (!value) continue;
+    const text = en() ? t(levelLabels[value]) + ' ' + t(label) : label + ' ' + levelLabels[value];
+    const badge = el('span', 'task-level level-' + value, text);
+    badge.prepend(icon(glyph));
+    details.append(badge);
+  }
+  if (plan.location) {
+    const place = el('span', 'task-location');
+    place.title = plan.location;
+    place.append(icon('location'), userText(plan.location));
+    details.append(place);
+  }
+  return details;
 }
 function taskCard(note, ui) {
   const items = todoItems(note);
@@ -142,7 +217,7 @@ function taskCard(note, ui) {
   const complete = !!items.length && done === items.length;
   const checklist = todoIsChecklist(note, items);
   const plan = planOf(note);
-  const calendarDay = ui.filter === 'week' && !plan.day ? ui.selectedDay : '';
+  const calendarDay = ['week', 'month'].includes(ui.filter) && !plan.day ? ui.selectedDay : '';
   const card = el('article', 'todo-card' + (checklist ? ' checklist' : ' simple') + (complete ? ' completed' : ''));
   card.dataset.noteId = note.id;
   const head = el('div', 'todo-card-head');
@@ -154,23 +229,33 @@ function taskCard(note, ui) {
   all.onchange = () => ui.check(note, items.map(item => ({ ...item, done: all.checked })));
   const title = button('', () => ui.openTask(note.id), 'todo-card-title');
   title.append(el('strong', '', note.title || t('未命名待办')));
+  if (plan.location || plan.importance || plan.urgency) title.append(taskDetails(plan));
   if (complete && plan.completedAt) {
     const stamp = new Intl.DateTimeFormat(locale(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(plan.completedAt);
     title.append(el('small', '', t('已完成') + ' · ' + stamp));
   } else if (note.reminderAt && !complete) {
     const occurrence = calendarDay && note.reminderRule !== 'none' ? reminderForDay(note, date(calendarDay)) : 0;
     const reminder = el('small', '', ui.reminder(note.reminderAt, note.reminderRule, note.reminderLunar, false, occurrence));
-    reminder.prepend(icon('clock'));
+    reminder.prepend(icon('bell'));
     title.append(reminder);
   }
   head.append(all, title);
   if (!complete) {
     const day = calendarDay || plannedDay(note);
-    const planButton = button(day ? dayLabel(day) : t('安排'), () => ui.schedule(note), 'task-date', 'calendar');
+    const planButton = button(day ? dayLabel(day) : t('安排'), () => ui.schedule(note), 'task-date', plan.time ? '' : 'calendar');
+    if (plan.time) {
+      const time = el('time', '', plan.time);
+      time.dateTime = day + 'T' + plan.time;
+      planButton.append(time);
+    }
     planButton.classList.toggle('overdue', !!day && day < dayKey() && plannedDay(note) < dayKey());
     planButton.classList.toggle('today', day === dayKey());
-    planButton.setAttribute('aria-label', t('安排计划日') + ' · ' + (day || t('未安排')));
+    planButton.setAttribute('aria-label', t('安排日期和时间') + ' · ' + [day || t('未安排'), plan.time].filter(Boolean).join(' '));
     head.append(planButton);
+  } else if (plan.time) {
+    const time = el('time', 'task-planned', t('原计划') + ' · ' + dayLabel(plan.day) + ' ' + plan.time);
+    time.dateTime = plan.day + 'T' + plan.time;
+    title.append(time);
   }
   const expanded = ui.expanded.has(note.id);
   if (checklist) {
@@ -207,19 +292,19 @@ function taskCard(note, ui) {
 
 export function renderPlans(list, ui) {
   const groups = groupTodos(list);
-  const { filter, selectedDay, query, clear, setFilter, selectDay, create } = ui;
-  filters([['all', '全部'], ['today', '今天', groups.today.length + groups.overdue.length], ['unscheduled', '未安排', groups.unscheduled.length],
-    ['done', '已完成'], ['week', '周历', undefined, 'calendar']], filter, setFilter);
-  $('week').hidden = filter !== 'week';
-  const schedule = filter === 'week' ? weekSchedule(list,selectedDay) : null;
+  const { filter, selectedDay, query, clear, setFilter, create } = ui;
+  filters([['today', '今天', groups.today.length + groups.overdue.length], ['all', '全部'], ['unscheduled', '未安排', groups.unscheduled.length],
+    ['done', '已完成'], ['week', '周历', undefined, 'calendar'], ['month','月历',undefined,'grid']], filter, setFilter);
+  const schedule = filter === 'week' ? weekSchedule(list, selectedDay) : filter === 'month' ? monthSchedule(list, selectedDay) : null;
+  $('week').hidden = !schedule;
   if (schedule) {
-    renderWeek(selectedDay, schedule, selectDay);
+    renderCalendar(selectedDay, schedule, ui);
     if (groups.unscheduled.length) {
       const assign = button((en() ? 'Add unscheduled tasks' : '从未安排选入') + ' · ' + groups.unscheduled.length,
         () => ui.assign(selectedDay, groups.unscheduled), 'week-assign', 'plus');
       $('week').append(assign);
     }
-  }
+  } else $('week').replaceChildren();
   const sections = [];
   const add = (key, label, notes) => {
     if (!notes.length) return;
@@ -237,10 +322,12 @@ export function renderPlans(list, ui) {
     sections.push(section);
   };
   if (schedule) {
-    const visible = schedule.entries.filter(row => row.days.includes(selectedDay));
-    const matching = completed => visible.filter(row => row.completed === completed).map(row => row.note);
-    add('day', formatDay(selectedDay, { month: 'long', day: 'numeric', weekday: 'short' }), matching(false));
-    add('done', en() ? 'Completed on this date' : '当天已完成', matching(true));
+    const visible = schedule.entries.filter(row => row.days.includes(selectedDay)).map(row => row.note);
+    // Sort each occurrence alongside that day's timed tasks, not by the first
+    // day the repeating task appeared in the grid.
+    const selected = groupTodos(visible, date(selectedDay));
+    add('day', formatDay(selectedDay, { month: 'long', day: 'numeric', weekday: 'short' }), selected.today);
+    add('done', en() ? 'Completed on this date' : '当天已完成', selected.done);
   } else {
     if (filter === 'all' || filter === 'today') {
       add('overdue', t('已逾期'), groups.overdue);
@@ -256,7 +343,7 @@ export function renderPlans(list, ui) {
   if (!sections.length) {
     if (query) noMatches(clear);
     else if (filter === 'done') renderEmpty('还没有完成的待办', '勾选完成后，可以在这里回顾。', 'check');
-    else if (filter === 'week') renderEmpty(en() ? 'No tasks on ' + dayLabel(selectedDay) : dayLabel(selectedDay) + '没有待办', '', 'calendar', '添加待办', create);
+    else if (schedule) renderEmpty(en() ? 'No tasks on ' + dayLabel(selectedDay) : dayLabel(selectedDay) + '没有待办', '', 'calendar', '添加待办', create);
     else if (filter === 'today') renderEmpty('今天的清单已清空', '', 'check', '安排今天', create);
     else if (filter === 'unscheduled') renderEmpty('没有待安排的事项', '', 'calendar', '新建待办', create);
     else renderEmpty('还没有待办', '直接添加待办，或从随笔、笔记中提取下一步。', 'todo', '新建待办', create);

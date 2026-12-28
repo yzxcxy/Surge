@@ -33,13 +33,14 @@ function firstInterval(anchor, target, rule) {
   return rule === 'weekly' ? Math.floor(days / 7) : days;
 }
 
-export function reminderOccurrences(when, rule = 'none', lunar = false, now = Date.now(), maximum = Number.MAX_SAFE_INTEGER) {
+export function reminderOccurrences(when, rule = 'none', lunar = false, now = Date.now(), maximum = Number.MAX_SAFE_INTEGER, until = Infinity) {
   if (!Number.isFinite(when) || when <= 0 || !Number.isSafeInteger(maximum) || maximum < 1) return [];
   const anchor = new Date(when);
   // A preview needs only the next occurrence. Never expand the usual alarm
   // scheduling horizon even if the requested maximum is larger.
   const limit = Math.min(maximum, { none: 1, daily: 90, weekly: 52, monthly: 24, yearly: 8 }[rule] || 1);
   const earliest = Math.max(now + 1000, when);
+  if (earliest > until) return [];
   const result = [];
   if (rule === 'none') return when >= earliest ? [when] : [];
 
@@ -49,6 +50,7 @@ export function reminderOccurrences(when, rule = 'none', lunar = false, now = Da
     start.setHours(0, 0, 0, 0);
     for (let offset = 0; offset < 366 * 9 && result.length < limit; offset++) {
       const date = new Date(start.getFullYear(), start.getMonth(), start.getDate() + offset, anchor.getHours(), anchor.getMinutes());
+      if (date.getTime() > until) break;
       const parts = lunarDateParts(date);
       if (parts.day === target.day && (rule === 'monthly' || parts.month === target.month) && date.getTime() >= earliest) result.push(date.getTime());
     }
@@ -67,6 +69,7 @@ export function reminderOccurrences(when, rule = 'none', lunar = false, now = Da
       date = new Date(anchor.getFullYear() + index, anchor.getMonth(), anchor.getDate(), anchor.getHours(), anchor.getMinutes());
       if (date.getMonth() !== anchor.getMonth() || date.getDate() !== anchor.getDate()) continue;
     } else break;
+    if (date.getTime() > until) break;
     if (date.getTime() >= earliest) result.push(date.getTime());
   }
   return result;

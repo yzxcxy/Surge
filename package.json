@@ -11,6 +11,8 @@
     "server": "node server/index.mjs",
     "test": "node --test tests/*.test.mjs",
     "test:web": "node tests/browser/run.mjs",
+    "mac:build": "bash scripts/build-mac.sh",
+    "test:mac": "bash scripts/build-mac.sh --test",
     "android:sync": "npx cap sync android",
     "android:open": "npx cap open android",
     "plugin:build": "npm --prefix obsidian install && npm --prefix obsidian run build"

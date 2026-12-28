@@ -100,6 +100,8 @@ try {
   await run('workflow', testWorkflows);
   await run('source', async page => (await import('./planning.mjs')).testSourceChoice(page), { mobile:true });
   await run('week', async page => (await import('./planning.mjs')).testWeekPicker(page), { mobile:true });
+  await run('calendar', async page => (await import('./planning.mjs')).testCalendarNavigation(page), { mobile:true, native:true });
+  await run('task-details', async page => (await import('./planning.mjs')).testTaskDetails(page));
   await run('editor', testEditor);
   await run('editor-failure', testEditorFailure);
   await run('mobile', testKeyboard, { native: true, mobile: true });

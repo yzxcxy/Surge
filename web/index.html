@@ -259,9 +259,28 @@
           <div id="todo-edit-items" class="todo-edit-items"></div>
           <button id="todo-add-item" class="todo-add-item" data-icon="plus">添加一项</button>
           <div class="plan-fields">
-            <label for="todo-day" data-icon="calendar">计划日</label>
+            <div class="plan-datetime">
+              <label for="todo-day" data-icon="calendar">计划日</label>
+              <label for="todo-time" data-icon="clock">计划时间</label>
+              <input id="todo-day" type="date" aria-label="计划日" max="9999-12-31">
+              <div class="plan-clock">
+                <input id="todo-time" type="time" aria-label="计划时间">
+                <button type="button" class="time-clear" data-icon="close" aria-label="清除计划时间" hidden></button>
+              </div>
+            </div>
             <div class="day-options" id="day-options"></div>
-            <input id="todo-day" type="date" aria-label="计划日" max="9999-12-31">
+            <div class="plan-row">
+              <label for="todo-location" data-icon="location">地点</label>
+              <input id="todo-location" type="text" autocomplete="off" placeholder="添加地点（可选）">
+            </div>
+            <div class="plan-row">
+              <span id="importance-label" data-icon="flag">重要程度</span>
+              <div id="todo-importance" class="plan-level" role="radiogroup" aria-labelledby="importance-label"></div>
+            </div>
+            <div class="plan-row">
+              <span id="urgency-label" data-icon="bolt">紧急程度</span>
+              <div id="todo-urgency" class="plan-level" role="radiogroup" aria-labelledby="urgency-label"></div>
+            </div>
             <button id="todo-reminder-button" class="todo-date-label" type="button" data-icon="bell"><span id="todo-date-text">设置提醒</span></button>
             <input id="todo-reminder" type="hidden">
             <button id="link-source" class="todo-date-label" type="button" data-icon="link">关联笔记或随笔</button>
@@ -272,10 +291,18 @@
       </div>
     </dialog>
     <dialog id="schedule-dialog" class="entry-dialog" aria-labelledby="schedule-heading">
-      <h2 id="schedule-heading">安排计划日</h2>
+      <h2 id="schedule-heading">安排日期和时间</h2>
       <p id="schedule-title" data-user-content></p>
+      <div class="plan-datetime">
+        <label for="schedule-date" data-icon="calendar">计划日</label>
+        <label for="schedule-time" data-icon="clock">计划时间</label>
+        <input id="schedule-date" type="date" aria-label="计划日" max="9999-12-31">
+        <div class="plan-clock">
+          <input id="schedule-time" type="time" aria-label="计划时间">
+          <button type="button" class="time-clear" data-icon="close" aria-label="清除计划时间" hidden></button>
+        </div>
+      </div>
       <div class="day-options" id="schedule-options"></div>
-      <input id="schedule-date" type="date" aria-label="计划日" max="9999-12-31">
       <p id="schedule-hint"></p>
       <p id="schedule-error" class="form-error" role="alert"></p>
       <div class="dialog-actions"><button id="schedule-cancel">取消</button><button id="schedule-save" class="primary">保存</button></div>

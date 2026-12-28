@@ -115,12 +115,15 @@ export async function testWorkflows(page) {
   await page.click('.task-date');
   await page.click('#schedule-options button:nth-child(3)');
   await page.click('#schedule-save');
+  await page.waitForSelector('#schedule-dialog', { state:'hidden' });
+  assert.equal(await page.locator('.group-today').count(), 0);
+  await page.click('[data-filter=all]');
   await page.locator('.group-upcoming').waitFor();
   const planned = (await snapshot(page)).notes.find(item => item.kind === 'todo');
   assert.equal(planned.reminderAt, 0);
   await page.click('[data-filter="week"]');
   const target = page.locator('.week-day[data-day="' + planned.background.plan.day + '"]');
-  if (!await target.count()) await page.locator('.week header button').last().click();
+  if (!await target.count()) await page.click('.calendar-next');
   await target.click();
   await page.locator('.group-day').waitFor();
   await page.click('#new-note');
@@ -144,12 +147,14 @@ export async function testWorkflows(page) {
   await page.click('#todo-archive');
   await page.waitForSelector('#todo-dialog', { state: 'hidden' });
   await page.click('.sidebar [data-tab="todos"]');
+  await page.click('[data-filter=all]');
   await page.locator('.group-upcoming').waitFor();
   await page.click('.sidebar [data-tab="memos"]');
   page.once('dialog', dialog => dialog.accept());
   await page.click('.memo-delete');
   await page.waitForSelector('.memo-card', {state: 'hidden'});
   await page.click('.sidebar [data-tab="todos"]');
+  await page.click('[data-filter=all]');
   assert.ok(await page.locator('.task-source').isDisabled());
   await page.click('[data-view=trash]');
   await page.click('.note-card');
@@ -162,6 +167,7 @@ export async function testWorkflows(page) {
   await page.context().setOffline(true);
   await reload(page);
   await page.click('.sidebar [data-tab=todos]');
+  await page.click('[data-filter=all]');
   assert.ok(await page.locator('.task-source').isEnabled());
   await page.click('.todo-expand');
   assert.ok(await page.locator('.todo-card-items input').first().isChecked());
@@ -425,6 +431,8 @@ export async function testLegacy(page) {
   await page.click('#todo-done');
   await page.locator('.related-task').waitFor();
   await page.click('.sidebar [data-tab=todos]');
+  assert.equal(await page.locator('.group-overdue .todo-card').count(),1);
+  await page.click('[data-filter=all]');
   assert.equal(await page.locator('.todo-card').count(),3);
   await page.getByText('旧版提醒',{exact:true}).waitFor();
   await page.locator('.group-overdue').waitFor();

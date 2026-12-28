@@ -1,6 +1,6 @@
 import { t, locale } from './preferences.mjs';
 import { button, createPager, el, icon, userText } from './ui.mjs';
-import { noteKind, todoItems } from './planner.mjs';
+import { noteKind, planOf, todoItems } from './planner.mjs';
 import { dayLabel } from './workspace.mjs';
 
 const en = () => locale() === 'en';
@@ -100,7 +100,8 @@ export function chooseUnscheduled(day, notes, apply, failure) {
     placeholder: en() ? 'Search unscheduled tasks' : '搜索未安排的待办',
     rows: notes.map(note => {
       const items = todoItems(note);
-      const detail = items.length === 1 && items[0].text === note.title ? '' : items.map(item => item.text).join(' · ');
+      const steps = items.length === 1 && items[0].text === note.title ? '' : items.map(item => item.text).join(' · ');
+      const detail = [planOf(note).location, steps].filter(Boolean).join(' · ');
       return { note, text: note.title || t('未命名待办'), detail };
     }),
     multiple: true, apply, failure

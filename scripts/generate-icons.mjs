@@ -1,5 +1,6 @@
 import { Resvg } from '@resvg/resvg-js';
 import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 // The folded sheet and sun share a single drawing across PWA and Android.
 // Keep the foreground inside the adaptive icon's safe circle. Android masks
@@ -30,6 +31,21 @@ const render = (size, adaptive = false, round = false) => {
   const source = `<svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108">${backdrop}<g transform="${transform}">${mark}</g></svg>`;
   return new Resvg(source, { fitTo: { mode: 'width', value: size } }).render().asPng();
 };
+
+// macOS uses a padded rounded tile. Reuse the vector so a desktop build
+// doesn't resize a small Android bitmap or rewrite other platforms' icons.
+if (process.argv[2] === '--mac') {
+  const tile = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+    <defs><filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feGaussianBlur stdDeviation="16"/></filter></defs>
+    <rect x="100" y="115" width="824" height="824" rx="186" fill="#152842" opacity=".26" filter="url(#shadow)"/>
+    <g transform="translate(100 100) scale(${824 / 108})"><rect width="108" height="108" rx="24.4" fill="url(#sky)"/>${mark}</g>
+  </svg>`;
+  for (const size of [16,32,128,256,512]) for (const scale of [1,2]) {
+    const png = new Resvg(tile, { fitTo:{ type:'width', value:size * scale } }).render().asPng();
+    writeFileSync(join(process.argv[3], `icon_${size}x${size}${scale === 2 ? '@2x' : ''}.png`), png);
+  }
+  process.exit(0);
+}
 
 for (const size of [192, 512]) {
   writeFileSync(new URL(`../web/icon-${size}.png`, import.meta.url), render(size));

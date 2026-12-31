@@ -43,7 +43,7 @@ export async function readExistingLibrary() {
 // tab must not pair the old operation log or key with the next vault's salt.
 export async function readVault(db) {
   const tx = db.transaction(['ops', 'meta']);
-  const names = ['deviceKey','salt','actor','clock','cursor','folders','memoDraft','aiUndo','macCalendar','generation','check'];
+  const names = ['deviceKey','salt','actor','clock','cursor','folders','memoDraft','memoDraftImages','aiUndo','macCalendar','generation','check'];
   const requests = [tx.objectStore('ops').getAll(), ...names.map(name => tx.objectStore('meta').get(name))];
   const [ops, ...values] = await Promise.all(requests.map(requestResult));
   return { ops, ...Object.fromEntries(names.map((name, i) => [name, values[i]])) };
@@ -135,9 +135,11 @@ export async function commitOps(db, ops, options = {}) {
   // without modifying the target. Bind the reverse lookup to this exact log.
   const snapshot = options.expectedIds && new Set(options.expectedIds);
   const purge = options.purge;
-  return guardedWrite(db, purge ? ['ops', 'meta', 'blobs'] : ['ops', 'meta'], before, (tx, checked) => {
+  const attachments = options.blobs || [];
+  return guardedWrite(db, purge || attachments.length ? ['ops', 'meta', 'blobs'] : ['ops', 'meta'], before, (tx, checked) => {
     const store = tx.objectStore('ops'), metadata = tx.objectStore('meta');
     function write() {
+      for (const blob of attachments) tx.objectStore('blobs').put(blob);
       if (purge) {
         const blobs = tx.objectStore('blobs');
         for (const id of purge.blobs) blobs.delete(id);

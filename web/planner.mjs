@@ -9,7 +9,7 @@ export function noteKind(note) {
 }
 
 export function withoutAttachments(value = '') {
-  return value.replace(/\n?!?\[[^\]]*\]\(surge-blob:[a-f0-9-]{36}\)/gi, '');
+  return value.replace(/\n?!?\[[^\]\n]*\]\(surge-blob:[a-f0-9-]{36}\)/gi, '');
 }
 
 // Parse a copied list without treating decimal numbers, dates or negative

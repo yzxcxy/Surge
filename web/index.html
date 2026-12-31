@@ -72,13 +72,18 @@
         <section id="capture" class="memo-composer" hidden>
           <div class="capture-line">
             <span data-icon="feather" class="capture-pen"></span>
-            <textarea id="memo-input" rows="1" placeholder="记下一个想法…" aria-label="随笔内容"></textarea>
+            <div class="capture-content">
+              <textarea id="memo-input" rows="1" placeholder="记下一个想法…" aria-label="随笔内容"></textarea>
+              <div id="memo-images" class="memo-images"></div>
+            </div>
             <div class="capture-actions">
+              <button id="memo-add-image" class="icon-button" type="button" data-icon="image" title="添加图片" aria-label="添加图片"></button>
+              <input id="memo-pick-image" type="file" accept="image/*" multiple hidden>
               <button id="memo-plan" type="button" hidden>存下并安排</button>
               <button id="memo-submit" class="primary" disabled><span>存为随笔</span></button>
             </div>
           </div>
-          <div class="memo-composer-footer"><span id="draft-status" role="status"></span><span class="memo-hint">Ctrl / ⌘ + Enter 保存</span></div>
+          <div class="memo-composer-footer"><span id="draft-status" role="status"></span><span id="memo-image-status" role="status"></span><span class="memo-hint">Ctrl / ⌘ + Enter 保存</span></div>
         </section>
         <div id="brief" hidden></div>
         <div id="other-results" hidden></div>
@@ -209,8 +214,13 @@
     </dialog>
     <dialog id="memo-dialog" class="entry-dialog memo-dialog" aria-labelledby="memo-edit-heading">
       <form id="memo-form">
-        <h2 id="memo-edit-heading">编辑随笔</h2>
+        <header>
+          <h2 id="memo-edit-heading">编辑随笔</h2>
+          <button id="memo-edit-add-image" class="quiet-action" type="button" data-icon="image">添加图片</button>
+          <input id="memo-edit-pick-image" type="file" accept="image/*" multiple hidden>
+        </header>
         <textarea id="memo-edit-text" rows="6" placeholder="记录此刻的想法…" aria-label="随笔内容"></textarea>
+        <div id="memo-edit-images" class="memo-images"></div>
         <p id="memo-error" class="form-error" role="alert"></p>
         <div class="dialog-actions"><button type="button" id="memo-restore" hidden>恢复</button><button type="button" id="memo-unarchive" hidden>取消归档</button><button type="button" id="memo-edit-cancel">取消</button><button type="submit" class="primary">保存</button></div>
       </form>

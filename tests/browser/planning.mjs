@@ -354,3 +354,59 @@ export async function testTaskDetails(page) {
   await save();
   await page.locator('.group-unscheduled .todo-card-title', { hasText:text }).waitFor();
 }
+
+export async function testTaskDeletion(page) {
+  await page.click('#tabbar [data-tab=todos]');
+  await page.click('[data-filter=all]');
+  const steps = page.locator(taskInput);
+  const close = async action => {
+    await page.click('#todo-' + action);
+    await hidden(page, '#todo-dialog');
+  };
+  for (const [title,day] of [['今后','2099-01-01'],['待安排',''],['今天',null]]) {
+    await page.click('#fab');
+    await steps.first().fill(title);
+    if (day !== null) await page.fill('#todo-day',day);
+    await close('done');
+  }
+  await page.click('.group-today .todo-card-title');
+  await page.evaluate(() => window.surgeSetVisibleHeight(365));
+  for (const text of ['出发','到达','']) {
+    await steps.last().press('Enter');
+    await steps.last().fill(text);
+  }
+  // A soft keyboard can send the edit without a Backspace keydown.
+  await steps.last().evaluate(input => input.dispatchEvent(new InputEvent('beforeinput',
+    {bubbles:true, cancelable:true, inputType:'deleteContentBackward'})));
+  assert.equal(await steps.count(),3);
+  await page.locator('.remove-step').nth(1).click();
+  await steps.last().fill('');
+  await steps.last().press('Backspace');
+  assert.deepEqual(await steps.evaluateAll(items => items.map(item => item.value)),['今天']);
+  await page.evaluate(() => window.surgeSetVisibleHeight(window.innerHeight));
+  assert.ok(await page.isHidden('#todo-title'));
+  assert.ok(await steps.first().evaluate(input => {
+    const row = input.closest('.todo-edit-row').getBoundingClientRect();
+    const add = document.querySelector('#todo-add-item').getBoundingClientRect();
+    return add.top - row.bottom < 8 && document.querySelector('.todo-scroll').scrollTop === 0;
+  }));
+  await close('done');
+  await page.click('.group-upcoming .todo-card-title');
+  page.once('dialog', dialog => dialog.accept());
+  await close('delete');
+  assert.deepEqual(await page.locator('.todo-card-title strong').allTextContents(),['今天','待安排']);
+  assert.ok(await page.locator('#todos').evaluate(list => {
+    const [first,second] = list.children;
+    return list.children.length === 2 &&
+      second.getBoundingClientRect().top - first.getBoundingClientRect().bottom <= parseFloat(getComputedStyle(list).rowGap);
+  }));
+  await page.click('[data-filter=today]');
+  await page.click('.group-today .todo-card-title');
+  page.once('dialog', dialog => dialog.accept());
+  await close('delete');
+  await page.locator('#empty h2').waitFor();
+  assert.ok(await page.locator('#empty h2').evaluate(heading =>
+    heading.getBoundingClientRect().top - document.querySelector('#filters').getBoundingClientRect().bottom < 40));
+  await page.click('#toast button');
+  await page.locator('.group-today .todo-card-title', {hasText:'今天'}).waitFor();
+}

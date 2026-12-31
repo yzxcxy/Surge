@@ -12,7 +12,8 @@ async function snapshot(client) {
       return {
         ids: ops.map(op => op.id), ciphertext: ops.map(op => op.ciphertext),
         pending: ops.filter(op => op.localPending).length,
-        salt: await getMeta(db, 'salt'), draft: await getMeta(db, 'memoDraft'), undo: await getMeta(db, 'aiUndo')
+        salt: await getMeta(db, 'salt'), draft: await getMeta(db, 'memoDraft'),
+        draftImages: await getMeta(db, 'memoDraftImages'), undo: await getMeta(db, 'aiUndo')
       };
     } finally { db.close(); }
   });
@@ -71,6 +72,8 @@ export async function testSync(page, peer, { base, token }) {
   const referenced = '记录大家喜爱的段落', followUp = '制作读书会摘录卡片';
   await tab(page, 'memos');
   await page.fill('#memo-input', original);
+  await page.setInputFiles('#memo-pick-image', 'web/icon-192.png');
+  await page.locator('#memo-images img').waitFor();
   await page.click('#memo-submit');
   const card = page.locator('.memo-card').filter({ hasText:'社区读书会' });
   const sourceId = await card.getAttribute('data-note-id');
@@ -89,6 +92,8 @@ export async function testSync(page, peer, { base, token }) {
   await page.click('#todo-urgency [value=low]');
   await page.click('#todo-done');
   await card.locator('.related-task', { hasText:manual }).waitFor();
+  await page.setInputFiles('#memo-pick-image', 'web/icon-512.png');
+  await page.locator('#memo-images img').waitFor();
   await page.fill('#memo-input', draft);
   await page.locator('#draft-status',{hasText:'已保存'}).waitFor();
   await page.locator('#memo-input').blur();
@@ -109,11 +114,19 @@ export async function testSync(page, peer, { base, token }) {
   assert.ok(local.draft && local.undo && !local.salt && local.pending === local.ids.length);
   assert.equal((await remote()).length, 0, 'Offline content was sent before connecting');
 
+  const posted = [];
+  const onUpload = request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.startsWith('/api/blobs/')) posted.push(request.url());
+  };
+  page.on('request', onUpload);
   await connect(page);
+  page.off('request', onUpload);
+  assert.equal(posted.length, 1, 'Only the published memo photo should upload');
   const migrated = await snapshot(page);
   assert.deepEqual(migrated.ids, local.ids, 'Migration changed operation history');
   assert.ok(migrated.salt && migrated.pending === 0 && migrated.ciphertext.every((value, i) => value !== local.ciphertext[i]));
   assert.ok(migrated.draft && migrated.draft !== local.draft && migrated.undo && migrated.undo !== local.undo, 'Local metadata did not rotate');
+  assert.ok(migrated.draftImages && migrated.draftImages !== local.draftImages);
   const uploaded = await remote();
   assert.deepEqual(uploaded.map(op => op.id).sort(), migrated.ids);
   const payload = JSON.stringify(uploaded);
@@ -123,9 +136,11 @@ export async function testSync(page, peer, { base, token }) {
   const replay = await snapshot(peer);
   assert.deepEqual(replay.ids, migrated.ids);
   assert.equal(replay.draft, undefined);
+  assert.equal(replay.draftImages, undefined);
   assert.equal(replay.undo, undefined);
   await tab(peer, 'memos');
   assert.equal(await peer.inputValue('#memo-input'), '');
+  await peer.waitForFunction(() => document.querySelector('.memo-card .memo-images img')?.naturalWidth === 192);
   assert.equal(await source(peer).locator('.related-task').count(), 3);
   await source(peer).locator('.related-task', { hasText:manual }).click();
   assert.equal(await peer.inputValue('#todo-day'), day);
@@ -165,6 +180,7 @@ export async function testSync(page, peer, { base, token }) {
   // records move to Trash on both devices.
   await reload(page);
   assert.equal(await page.inputValue('#memo-input'), draft);
+  await page.waitForFunction(() => document.querySelector('#memo-images img')?.naturalWidth === 512);
   await openUndo(page);
   for (const value of [checked, referenced]) {
     const protectedRow = page.locator('#ai-body .review-option', { hasText:value });

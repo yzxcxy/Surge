@@ -1,8 +1,8 @@
-const CACHE = 'surge-v49';
+const CACHE = 'surge-v50';
 const ASSETS = [
   '/', '/index.html', '/style.css', '/workspace.css', '/icon-192.png', '/icon-512.png',
   '/manifest.webmanifest', '/app.mjs', '/preferences.mjs', '/core.mjs', '/rekey.mjs',
-  '/db.mjs', '/rich-editor.mjs', '/attachments.mjs', '/categories.mjs', '/updates.mjs', '/todo-reminders.mjs', '/entrypoints.mjs',
+  '/db.mjs', '/rich-editor.mjs', '/attachments.mjs', '/memo-images.mjs', '/categories.mjs', '/updates.mjs', '/todo-reminders.mjs', '/entrypoints.mjs',
   '/ui.mjs', '/workspace.mjs', '/mindmap-layout.mjs', '/changes.mjs', '/planner.mjs', '/proposals.mjs',
   '/review.mjs', '/chooser.mjs', '/focus.mjs', '/ai-review.mjs',
   '/codex.html', '/library-bridge.mjs', '/library-tools.mjs'

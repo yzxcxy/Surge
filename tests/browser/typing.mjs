@@ -195,6 +195,23 @@ async function structuredText(page) {
     rows.map(row => [row.querySelectorAll('input').length,row.textContent.trim()])),
     [[1,'准备'],[1,'整理出发'],[1,'到站'],[1,'确认路线']]);
   await end();
+  await start(page,'删除待办行');
+  await keys.insertText('上文');
+  await keys.press('Enter');
+  await keys.press('Enter');
+  await page.click('[data-insert=task]');
+  await keys.insertText('甲\n乙');
+  for (const remaining of ['乙','']) {
+    await page.locator('#note-body li').first().evaluate(item => {
+      const text = item.lastChild;
+      getSelection().collapse(text,text.length);
+    });
+    await keys.press('Backspace');
+    await keys.press('Backspace');
+    assert.deepEqual(await contents(page).then(rows => rows.map(text => text.trim())),
+      remaining ? ['上文','',remaining] : ['上文',''], 'Keep the intentional blank line only');
+  }
+  await end();
   await start(page,'连续软换行');
   await keys.type('- ');
   await keys.insertText('首行');

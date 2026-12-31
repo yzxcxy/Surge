@@ -205,6 +205,7 @@ test('task suggestions leave a shared URL in the source and honor a selected pas
   assert.deepEqual(suggestTask(memo, '读书会\n☑ 已借书\n1. 订场地\n2、打印书单').items.map(row=>row.text), ['订场地','打印书单']);
   assert.deepEqual(suggestTask(note, '☐ 另一件事', '只提取这一句').items, [{text:'只提取这一句',done:false}]);
   assert.equal(withoutAttachments('正文\n![照片](surge-blob:' + crypto.randomUUID() + ')'),'正文');
+  assert.equal(withoutAttachments('预订[周五\n![照片](surge-blob:' + crypto.randomUUID() + ')'),'预订[周五');
   assert.deepEqual(taskLines('☑ 出发\n- [x] 到达\n- [ ] 回家\n3.14 公里\n2026.12.27').map(({text,done})=>[text,done]),
     [['出发',true],['到达',true],['回家',false],['3.14 公里',false],['2026.12.27',false]]);
 });

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { read } from './integrity.mjs';
 
 // Observe the test context's database so a preview that silently wrote an
 // operation, replaced the previous undo record or lost a draft would fail.
@@ -364,7 +365,11 @@ async function exerciseReview(page) {
   await click('#settings-back');
   await click('#focus-stop');
   await click('.task-source');
-  assert.equal(await $('#memo-edit-text').inputValue(), source + '\n' + marker);
+  assert.equal(await $('#memo-edit-text').inputValue(), source);
+  // A missing photo is retryable. Importing or opening the source must
+  // preserve its complete body, including the unavailable reference.
+  await $('#memo-edit-images .memo-photo-open.failed').waitFor();
+  assert.equal((await read(page)).records.find(note => note.id === sourceId).body, source + '\n' + marker);
   await click('#memo-edit-cancel');
   await tab(page, 'memos');
   assert.equal(await $('.memo-card').count(), 4);

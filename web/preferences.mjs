@@ -97,6 +97,7 @@ const translations = {
   '已复制': 'Copied', '绘图操作': 'Drawing actions', '导图操作': 'Mind map actions', '下载': 'Download',
   '单个文件不超过 5 MB': 'Files must be 5 MB or smaller.', '附件保存失败': 'Could not save the attachment.',
   '图片笔记':'Photo note',
+  '请选择图片文件':'Choose an image file.', '图片无法读取，请换一张重试':'Could not read this image. Try a different one.',
   '相册可多选。超过 5 MB 的 JPEG、PNG、WebP 会尝试压缩副本，单张上限 32 MB。': 'Select multiple photos. We try to compress copies of JPEG, PNG and WebP files over 5 MB, up to 32 MB each.',
   '图片无法读取，可改用附件添加': 'Could not open this image. Try attaching it as a file.',
   '图片过大，请缩小后再插入': 'Image too large. Resize it before inserting.',

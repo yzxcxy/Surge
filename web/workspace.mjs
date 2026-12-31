@@ -1,5 +1,6 @@
 import { t, locale } from './preferences.mjs';
 import { el, icon, button, userText } from './ui.mjs';
+import { memoParts } from './memo-images.mjs';
 import { dayKey, shiftDay, shiftMonth, groupTodos, weekSchedule, monthSchedule, reminderForDay, todoDone, todoItems, todoIsChecklist, noteKind, planOf, plannedDay, memoFiled, withoutAttachments } from './planner.mjs';
 
 const $ = id => document.getElementById(id);
@@ -102,7 +103,14 @@ export function renderMemos(list, ui) {
     const pin = button(t(note.pinned ? '取消置顶' : '置顶'), () => change(note, 'pinned', !note.pinned), 'icon-button', 'pin', true);
     pin.setAttribute('aria-pressed', String(!!note.pinned));
     header.append(timestamp, pin);
-    const body = el('div', 'memo-card-body', note.body);
+    const { text, images } = memoParts(note.body);
+    const body = el('div', 'memo-card-body', text);
+    card.append(header, body);
+    if (images.length) {
+      const tray = el('div', 'memo-images');
+      ui.gallery.show(tray, images);
+      card.append(tray);
+    }
     const related = el('div', 'source-links');
     renderLinks(related, links.get(note.id), openTask);
     const footer = el('footer');
@@ -114,7 +122,7 @@ export function renderMemos(list, ui) {
       if (confirm(t('删除这条随笔？'))) change(note, 'deleted', true);
     }, 'memo-delete icon-button', 'trash', true));
     footer.append(task, actions);
-    card.append(header, body, related, footer);
+    card.append(related, footer);
     return card;
   });
   $('empty').hidden = !!visible.length;

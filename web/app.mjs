@@ -3,6 +3,7 @@ import { initializePreferences, locale, setLanguage, setTheme, t } from './prefe
 import { bytesToUrl, decryptValue, deriveKey, downloadBlob, encryptValue, exchange, fetchInfo, historyForNote, emptyNote, materialize, planUploads, reencryptOps, uploadBlob, urlToBytes } from './core.mjs';
 import { allBlobs, allOps, getBlob, getMeta, readSyncBatch, openDb, putBlobs, readVault, commitOps, replaceVault } from './db.mjs';
 import { fileEntry, filePayload, transferEntries, initImageViewer, photoCovers } from './attachments.mjs';
+import { bindMemoImages, memoGallery, memoParts, composeMemo } from './memo-images.mjs';
 import { attachmentNode, bookmarkRange, insertMediaBlocks, tableNode, renderInlineMarkdown, renderMarkdown, serializeMarkdown, compactTablePreview } from './rich-editor.mjs';
 import { APP_VERSION, DEFAULT_REPOSITORY, compareVersions, latestRelease } from './updates.mjs';
 import { lunarDayLabel, reminderOccurrences, reminderNotificationId } from './todo-reminders.mjs';
@@ -37,7 +38,19 @@ const covers = photoCovers(async id => {
 });
 let notes = new Map(), current = null, draftId = null, view = 'all', tab = 'notes', query = '';
 let syncing = false, syncQueued = false, connecting = false, syncTimer, writeQueue = Promise.resolve();
-let memoDraft, draftConflict = false, postingMemo = false;
+let memoDraft, savedDraftImages, draftConflict = false, postingMemo = false;
+const gallery = memoGallery(payloadFor, viewImage);
+const captureImages = bindMemoImages($('capture'), gallery, {
+  changed: persistDraft, update: updateMemoSubmit,
+  message(status, notice) {
+    $('memo-image-status').textContent = status;
+    if (notice) toast(notice);
+  }
+});
+const editImages = bindMemoImages($('memo-form'), gallery, {
+  changed: updateMemoEdit, update: updateMemoEdit,
+  message(status, notice) { $('memo-error').textContent = status || notice || ''; }
+});
 let memoFilter = 'all', planFilter = 'today', calendarMode = '', calendarDay = dayKey(), links = new Map();
 let todoSource = null, todoSourceId = '', todoOriginal = null, memoOriginal = null;
 let aiUndo, undoCipher;
@@ -52,7 +65,7 @@ let attachmentWriteQueue = Promise.resolve();
 let attachmentTarget = null, attachmentPayload = null;
 let selectMode = false, selectedNotes = new Set(), moveTargets = [];
 let editingTodoId = null, todoExpanded = new Set(), completedTodosOpen = false;
-let editingMemoId = null;
+let editingMemoId = null, savingMemoEdit = false;
 let draftUntouched = false;
 let todoReminderRule = 'none', todoReminderLunar = false, reminderSelectedDate = null, reminderMonth = null;
 let notificationSyncTimer = null, notificationSync = Promise.resolve();
@@ -404,7 +417,7 @@ function updateCardText(note, title, preview) {
   const kind = noteKind(note);
   let text = kind === 'mindmap' ? mindmapPreview(note.body) : previewBody(note.body);
   if (kind === 'note') text = compactTablePreview(text).replace(/\n[ \t]*\n+/g, '\n');
-  if (kind === 'note' && !text && note.body.includes('![')) {
+  if ((kind === 'note' || kind === 'memo') && !text && note.body.includes('![')) {
     const images = [...note.body.matchAll(/!\[[^\]\n]*\]\(surge-blob:([a-f0-9-]{36})\)/gi)];
     if (images.length) {
       title.textContent = note.title.trim() || t('图片笔记');
@@ -639,9 +652,10 @@ function render() {
       check: toggleTasks, openTask: openTodoEditor, schedule: openSchedule, source: availableSource, openSource, reminder: todoReminderText
     });
   } else $('todos').replaceChildren();
+  gallery.clear($('memo-list'));
   if (tab === 'memos') {
     renderMemos(list, {
-      appendCards,
+      appendCards, gallery,
       filter: memoFilter, setFilter: filter => { memoFilter = filter; render(); },
       links, query, clear: clearSearch, openTask: openTodoEditor, change: changeMemo, edit: openMemoEditor,
       file: note => changeMemo(note, 'background', memoFileValue(note, !memoFiled(note))),
@@ -952,8 +966,12 @@ async function writeChanges(changes, options) {
     updates.aiUndo = await encryptValue(key, undo);
   }
   const purge = options.purge && purgeSet(new Set(batch.next.keys()), notes, notes);
+  const blobs = [];
+  for (const { id, payload } of options.attachments || []) {
+    blobs.push({ id, ciphertext:await encryptValue(key, payload), localPending:true });
+  }
   await commitOps(db, batch.ops, {
-    ...vaultGuard(), expected, expectedIds, purge,
+    ...vaultGuard(), expected, expectedIds, purge, blobs,
     meta: { ...updates, clock: batch.clock }, expectedMeta: { ...expectedMeta, clock: revision }
   });
   clock = revision = batch.clock;
@@ -1051,8 +1069,15 @@ $('retry-save').onclick = async () => {
   catch (error) { toast(failureText(error)); }
   finally { $('retry-save').disabled = false; }
 };
+function pendingMemoSave() {
+  return postingMemo || savingMemoEdit || captureImages.busy || editImages.busy ||
+    (savedDraftImages && savedDraftImages !== captureImages.images);
+}
 window.addEventListener('beforeunload', event => {
-  if (retryEdits.size || attachmentSaves.size) { event.preventDefault(); event.returnValue = true; }
+  if (retryEdits.size || attachmentSaves.size || pendingMemoSave()) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
 });
 function discardDraft() {
   if (draftId) notes.delete(draftId);
@@ -1087,23 +1112,32 @@ function fitCapture() {
   input.style.height = Math.min(210, input.scrollHeight) + 'px';
 }
 function updateMemoSubmit() {
-  const empty = !$('memo-input').value.trim();
-  $('memo-submit').disabled = postingMemo || empty;
+  const empty = !$('memo-input').value.trim() && !captureImages.images.length;
+  $('memo-submit').disabled = postingMemo || captureImages.busy || empty;
   $('memo-plan').hidden = empty;
-  $('memo-plan').disabled = postingMemo;
-  $('capture').classList.toggle('writing', !!$('memo-input').value);
+  $('memo-plan').disabled = postingMemo || captureImages.busy;
+  $('memo-add-image').disabled = postingMemo;
+  $('capture').classList.toggle('writing', !empty || captureImages.busy);
 }
 function persistDraft() {
   const text = $('memo-input').value;
+  const images = captureImages.images;
   updateMemoSubmit();
   fitCapture();
   if (draftConflict) return;
+  $('draft-status').textContent = '';
   enqueueWrite(async () => {
-    if ($('memo-input').value !== text || draftConflict) return;
-    const encrypted = text ? await encryptValue(key, text) : null;
-    await commitOps(db, [], { ...vaultGuard(), expectedMeta: { memoDraft }, meta: { memoDraft: encrypted } });
+    if ($('memo-input').value !== text || images !== captureImages.images || draftConflict) return;
+    // The small draft ciphertext guards both entries. Never encrypt megabytes
+    // on each keystroke or put unsubmitted photos in the upload queue.
+    const draft = images.length ? { text, imageCount:images.length } : text;
+    const encrypted = draft ? await encryptValue(key, draft) : null;
+    const meta = { memoDraft:encrypted };
+    if (images !== savedDraftImages) meta.memoDraftImages = images.length ? await encryptValue(key, images) : null;
+    await commitOps(db, [], { ...vaultGuard(), expectedMeta: { memoDraft }, meta });
     memoDraft = encrypted ?? undefined;
-    $('draft-status').textContent = text ? '草稿已保存在本机' : '';
+    savedDraftImages = images;
+    if ($('memo-input').value === text && images === captureImages.images) $('draft-status').textContent = draft ? '草稿已保存在本机' : '';
   }).catch(error => {
     draftConflict = error.code === 'STALE';
     $('draft-status').textContent = draftConflict ? '其他窗口已有草稿，本次输入请及时保存' : '草稿未保存，请重试';
@@ -1124,13 +1158,22 @@ async function changeMemo(note, field, value) {
     return false;
   }
 }
+function updateMemoEdit() {
+  const input = $('memo-edit-text');
+  input.readOnly = !!memoOriginal?.deleted || savingMemoEdit;
+  $('memo-edit-add-image').disabled = savingMemoEdit;
+  $('memo-form').querySelector('[type=submit]').disabled = input.readOnly || editImages.busy ||
+    (!input.value.trim() && !editImages.images.length);
+}
 function openMemoEditor(id) {
   const note = notes.get(id);
   if (!note) return;
   editingMemoId = id;
   memoOriginal = note;
-  $('memo-edit-text').value = note.body || '';
-  $('memo-edit-text').readOnly = !!note.deleted;
+  const { text, images } = memoParts(note.body);
+  $('memo-edit-text').value = text;
+  editImages.reset(images, !!note.deleted);
+  updateMemoEdit();
   $('memo-error').textContent = '';
   $('memo-restore').hidden = !note.deleted;
   $('memo-unarchive').hidden = note.deleted || !note.archived;
@@ -1140,8 +1183,9 @@ function openMemoEditor(id) {
 }
 async function submitMemo(plan = false) {
   const input = $('memo-input');
-  const body = input.value.trim();
-  if (!body || postingMemo) return;
+  if (postingMemo || captureImages.busy) return;
+  const { body, attachments } = composeMemo(input.value, captureImages.images);
+  if (!body) return;
   const id = crypto.randomUUID();
   postingMemo = true;
   input.readOnly = true;
@@ -1149,16 +1193,18 @@ async function submitMemo(plan = false) {
   try {
     await writeQueue;
     const fields = { kind: 'memo', body, updatedAt: Date.now() };
-    const cleanup = draftConflict ? {} : { expectedMeta: { memoDraft }, meta: { memoDraft: null } };
+    const cleanup = draftConflict ? {} : { expectedMeta: { memoDraft }, meta: { memoDraft: null, memoDraftImages:null } };
     // A draft in another tab should survive even when this capture is posted.
-    try { await saveFields(id, fields, cleanup); }
+    try { await saveFields(id, fields, { ...cleanup, attachments }); }
     catch (error) {
       if (error.code !== 'STALE' || draftConflict) throw error;
-      await saveFields(id, fields);
+      await saveFields(id, fields, { attachments });
     }
     input.value = '';
+    captureImages.reset();
+    savedDraftImages = captureImages.images;
     $('draft-status').textContent = '';
-    draftConflict = localIssues.has('memoDraft');
+    draftConflict = localIssues.has('memoDraft') || localIssues.has('memoDraftImages');
     memoDraft = undefined;
     if (tab === 'memos') {
       memoFilter = 'all';
@@ -1217,6 +1263,21 @@ function addTodoEditItem(item = { text: '', done: false }, position = {}) {
     focusTodoEditInput(previous);
     $('todo-error').textContent = '';
   };
+  const removeStep = () => {
+    const target = row.previousElementSibling || row.nextElementSibling;
+    if (target) { row.remove(); syncTodoEditorLayout(); focusTodoEditInput(target); }
+    else { input.value = ''; check.checked = false; input.focus(); }
+  };
+  const deleteEmptyStep = event => {
+    if (input.value || event.isComposing || !event.cancelable || $('todo-edit-items').children.length < 2) return;
+    event.preventDefault();
+    $('first-step').hidden = true;
+    removeStep();
+  };
+  // Mobile keyboards may send only beforeinput, without a Backspace keydown.
+  input.onbeforeinput = event => {
+    if (event.inputType === 'deleteContentBackward') deleteEmptyStep(event);
+  };
   input.onkeydown = event => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.altKey && ['ArrowUp','ArrowDown'].includes(event.key)) {
@@ -1227,19 +1288,9 @@ function addTodoEditItem(item = { text: '', done: false }, position = {}) {
       return;
     }
     if (event.key === 'Enter' && !event.defaultPrevented) { event.preventDefault(); focusTodoEditInput(addTodoEditItem(undefined, { after: row })); }
-    else if (event.key === 'Backspace' && !input.value && $('todo-edit-items').children.length > 1) {
-      event.preventDefault();
-      const previous = row.previousElementSibling || row.nextElementSibling;
-      row.remove();
-      syncTodoEditorLayout();
-      focusTodoEditInput(previous);
-    }
+    else if (event.key === 'Backspace') deleteEmptyStep(event);
   };
-  const remove = button(t('删除此项'), () => {
-    const target = row.previousElementSibling || row.nextElementSibling;
-    if (target) { row.remove(); syncTodoEditorLayout(); focusTodoEditInput(target); }
-    else { input.value = ''; check.checked = false; input.focus(); }
-  }, 'icon-button remove-step', 'close', true);
+  const remove = button(t('删除此项'), removeStep, 'icon-button remove-step', 'close', true);
   row.append(insert, check, input, remove);
   if (position.after) $('first-step').hidden = true;
   if (position.before) position.before.before(row);
@@ -2021,9 +2072,16 @@ async function activateVault(snapshot) {
   server = syncConfigured() ? localStorage.getItem('surge-server') : null;
   token = syncConfigured() ? localStorage.getItem('surge-token') : null;
   memoDraft = snapshot.memoDraft;
-  const draft = await readLocal(memoDraft, 'memoDraft', text => typeof text === 'string');
-  draftConflict = localIssues.has('memoDraft');
-  $('memo-input').value = draft || '';
+  const draft = await readLocal(memoDraft, 'memoDraft', value => typeof value === 'string' ||
+    (typeof value?.text === 'string' && Number.isInteger(value.imageCount) && value.imageCount > 0));
+  const images = await readLocal(snapshot.memoDraftImages, 'memoDraftImages', value =>
+    Array.isArray(value) && value.length === draft?.imageCount && value.every(photo =>
+      photo?.kind === 'image' && typeof photo.name === 'string' && typeof photo.data === 'string' && typeof photo.mime === 'string'));
+  if (draft?.imageCount && !images) localIssues.add('memoDraftImages');
+  draftConflict = localIssues.has('memoDraft') || localIssues.has('memoDraftImages');
+  $('memo-input').value = typeof draft === 'string' ? draft : draft?.text || '';
+  captureImages.reset(images);
+  savedDraftImages = captureImages.images;
   undoCipher = snapshot.aiUndo;
   aiUndo = await readLocal(undoCipher, 'aiUndo', value => Array.isArray(value?.entries) &&
     value.entries.every(entry => typeof entry?.id === 'string' && !!entry.stamps));
@@ -2033,7 +2091,7 @@ async function activateVault(snapshot) {
   updateTodoViewport();
   render();
   fitCapture();
-  if (draft) $('draft-status').textContent = '草稿已保存在本机';
+  if (draft && !draftConflict) $('draft-status').textContent = '草稿已保存在本机';
   if (localNotifications() && [...notes.values()].some(note => !note.deleted && !note.purged && !note.archived && noteKind(note) === 'todo' && note.reminderAt && todoItems(note).some(item => !item.done))) {
     ensureNotificationPermission().then(allowed => { if (allowed) queueReminderSync(); });
   } else queueReminderSync();
@@ -2051,7 +2109,7 @@ async function activateVault(snapshot) {
           await writeQueue;
           if (notificationSyncTimer) dispatchReminders();
           await notificationSync;
-          if (resetting || connecting || draftConflict || retryEdits.size || pendingInsertions.size) return false;
+          if (resetting || connecting || draftConflict || retryEdits.size || pendingInsertions.size || pendingMemoSave()) return false;
           if ($('todo-dialog').open && JSON.stringify(taskEditorState()) !== initialTaskState) return false;
           return !document.querySelector('dialog[open]:not(#todo-dialog)');
         }
@@ -2086,7 +2144,7 @@ async function bootstrap() {
   localStorage.setItem('surge-glass-default-v2', '1');
   const snapshot = await readVault(db);
   if (!snapshot.deviceKey) {
-    if (snapshot.ops.length || snapshot.memoDraft || snapshot.aiUndo || snapshot.macCalendar || snapshot.folders || (snapshot.salt && syncConfigured())) { showLegacy(); return; }
+    if (snapshot.ops.length || snapshot.memoDraft || snapshot.memoDraftImages || snapshot.aiUndo || snapshot.macCalendar || snapshot.folders || (snapshot.salt && syncConfigured())) { showLegacy(); return; }
     const deviceKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
     try {
       await commitOps(db, [], { expectedMeta: { deviceKey: undefined }, meta: { deviceKey } });
@@ -2819,6 +2877,24 @@ function focusIn(node, atStart = false) {
   caret.collapse(atStart);
   focusRange(caret);
 }
+// Backspacing the first empty checkbox should not leave an empty paragraph
+// for every removed item. Reuse an adjacent caret position when available.
+function removeFirstChecklistItem(item) {
+  const list = item.parentElement;
+  const next = item.nextElementSibling;
+  if (next) {
+    item.remove();
+    focusItemStart(next);
+    return true;
+  }
+  const adjacent = [list.previousElementSibling, list.nextElementSibling]
+    .find(block => block?.matches('p,h1,h2,h3,h4,h5,h6'));
+  if (!adjacent) return false;
+  const atStart = adjacent === list.nextElementSibling;
+  list.remove();
+  focusIn(adjacent, atStart);
+  return true;
+}
 function leaveStructuredBlock(item, preserveContent = false) {
   beginHistoryMutation();
   try {
@@ -2938,7 +3014,8 @@ function handleStructuredEdit(event, action) {
         outdentListItem(item);
         focusItemStart(item);
         saveEditorBody();
-      } else leaveStructuredBlock(item, !empty);
+      } else if (empty && checkbox && removeFirstChecklistItem(item)) saveEditorBody();
+      else leaveStructuredBlock(item, !empty);
     } finally { endHistoryMutation(); }
     return;
   }
@@ -4589,9 +4666,11 @@ $('memo-input')?.addEventListener('keydown', event => {
 });
 $('memo-submit').onclick = () => submitMemo();
 $('memo-plan').onclick = () => submitMemo(true);
+$('memo-edit-text').addEventListener('input', updateMemoEdit);
 function requestMemoClose() {
-  if ($('memo-form').querySelector('[type=submit]').disabled) return;
-  if (memoOriginal?.body === $('memo-edit-text').value || confirm(t('要放弃未保存的随笔修改吗？'))) $('memo-dialog').close();
+  if (savingMemoEdit) return;
+  const unchanged = !editImages.busy && memoOriginal?.body === composeMemo($('memo-edit-text').value, editImages.images).body;
+  if (memoOriginal?.deleted || unchanged || confirm(t('要放弃未保存的随笔修改吗？'))) $('memo-dialog').close();
 }
 $('memo-edit-cancel').onclick = requestMemoClose;
 $('memo-dialog').oncancel = event => { event.preventDefault(); requestMemoClose(); };
@@ -4600,17 +4679,22 @@ $('memo-restore').onclick = async () => { if (await changeMemo(memoOriginal, 'de
 $('memo-unarchive').onclick = async () => { if (await changeMemo(memoOriginal, 'archived', false)) $('memo-dialog').close(); };
 $('memo-form').addEventListener('submit', async event => {
   event.preventDefault();
-  const body = $('memo-edit-text').value.trim();
-  if (!editingMemoId || !body || memoOriginal.deleted) return;
-  const submit = $('memo-form').querySelector('[type=submit]');
-  submit.disabled = true;
+  if (!editingMemoId || $('memo-form').querySelector('[type=submit]').disabled) return;
+  const { body, attachments } = composeMemo($('memo-edit-text').value, editImages.images);
+  savingMemoEdit = true;
+  updateMemoEdit();
   try {
-    if (memoOriginal.body !== body) await saveFields(editingMemoId, { body, updatedAt: Date.now() }, { expected: new Map([[editingMemoId, memoOriginal.stamps]]) });
+    if (memoOriginal.body !== body) await saveFields(editingMemoId, { body, updatedAt: Date.now() },
+      { expected: new Map([[editingMemoId, memoOriginal.stamps]]), attachments });
     $('memo-dialog').close();
   } catch (error) { $('memo-error').textContent = failureText(error); }
-  finally { submit.disabled = false; }
+  finally { savingMemoEdit = false; updateMemoEdit(); }
 });
-$('memo-dialog').addEventListener('close', () => { editingMemoId = memoOriginal = null; });
+$('memo-dialog').addEventListener('close', () => {
+  if ($('memo-dialog').open) return;
+  editingMemoId = memoOriginal = null;
+  editImages.reset();
+});
 updateMemoSubmit();
 $('search').onfocus = closeCategoryPanel;
 $('search').oninput = event => { query = event.target.value.toLowerCase().trim(); render(); };

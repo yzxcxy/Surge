@@ -61,7 +61,7 @@ export function indexLinks(notes) {
 // the vault key and verify it has not changed before replacing the snapshot.
 export async function reencryptLocalState(db, oldKey, newKey) {
   const before = {}, after = {};
-  for (const name of ['memoDraft', 'aiUndo', 'folders', 'macCalendar']) {
+  for (const name of ['memoDraft', 'memoDraftImages', 'aiUndo', 'folders', 'macCalendar']) {
     before[name] = await getMeta(db, name);
     if (before[name] !== undefined) after[name] = await encryptValue(newKey, await decryptValue(oldKey, before[name]));
   }

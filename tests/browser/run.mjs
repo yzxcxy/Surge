@@ -95,6 +95,8 @@ try {
   await run('typing-mobile', async page => (await import('./typing.mjs')).testMobileTyping(page), {native:true,mobile:true});
   await run('attachments', async page => (await import('./attachments.mjs')).testAttachments(page));
   await run('photo-mobile', async page => (await import('./attachments.mjs')).testMobilePhoto(page), {native:true,mobile:true});
+  await run('memo-images', async page => (await import('./memo-images.mjs')).testMemoImages(page));
+  await run('memo-images-mobile', async page => (await import('./memo-images.mjs')).testMobileMemoImages(page), {native:true,mobile:true});
   await run('focus', testFocus);
   await run('focus-panel', async page => (await import('./focus-panel.mjs')).testFocusPanel(page));
   await run('workflow', testWorkflows);
@@ -102,6 +104,7 @@ try {
   await run('week', async page => (await import('./planning.mjs')).testWeekPicker(page), { mobile:true });
   await run('calendar', async page => (await import('./planning.mjs')).testCalendarNavigation(page), { mobile:true, native:true });
   await run('task-details', async page => (await import('./planning.mjs')).testTaskDetails(page));
+  await run('task-delete', async page => (await import('./planning.mjs')).testTaskDeletion(page), { mobile:true, native:true });
   await run('editor', testEditor);
   await run('editor-failure', testEditorFailure);
   await run('mobile', testKeyboard, { native: true, mobile: true });

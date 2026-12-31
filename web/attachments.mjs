@@ -204,8 +204,9 @@ export function initImageViewer($, t) {
     const photo = photos[index];
     full.src = photo.src;
     full.alt = photo.alt;
-    $('image-name').textContent = photo.closest('figure').querySelector('figcaption')?.textContent ||
-      photo.closest('figure').dataset.marker.split(']')[0].slice(2);
+    const figure = photo.closest('figure');
+    $('image-name').textContent = figure?.querySelector('figcaption')?.textContent ||
+      figure?.dataset.marker.split(']')[0].slice(2) || photo.alt;
     $('image-count').textContent = (index + 1) + ' / ' + photos.length;
     prev.disabled = !index;
     next.disabled = index === photos.length - 1;
@@ -233,9 +234,9 @@ export function initImageViewer($, t) {
     full.alt = $('image-name').textContent = '';
     photos = [];
   };
-  return card => {
+  return (card, scope = $('note-body')) => {
     const selected = card.querySelector('img');
-    photos = [...$('note-body').querySelectorAll('figure img')].filter(img => img === selected || img.naturalWidth);
+    photos = [...scope.querySelectorAll('figure img, .memo-photo-open img')].filter(img => img === selected || img.naturalWidth);
     if (!photos.includes(selected)) return;
     card.focus({preventScroll:true});
     dialog.showModal();
